@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+if [ ! -t 0 ] && [ -r /dev/tty ]; then exec < /dev/tty; fi
 
 # ===== ESTILO Z-TUNNEL (SLATE + VIOLET + CYAN + MINT) =====
 N='\033[0m'

@@ -1,4 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
+if [ ! -t 0 ] && [ -r /dev/tty ]; then exec < /dev/tty; fi
 set -e
 REPO_RAW="https://raw.githubusercontent.com/chelo00/ztunnel/main"
 pkg update -y >/dev/null 2>&1 || true

@@ -1,4 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
+if [ ! -t 0 ] && [ -r /dev/tty ]; then exec < /dev/tty; fi
 
 N='\033[0m'
 V='\033[38;5;141m'
