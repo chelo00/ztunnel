@@ -37,13 +37,17 @@ TCFG_EOF
 
 limpiar_local() {
   pkill -f "zt_b32.py|zt_bin.py|dns_wg_client.py|dns_wg_b32.py|dns_wg_bin.py" 2>/dev/null || true
-  sleep 0.3
+  sleep 0.2
 }
 
 estado_puente() {
-  if pgrep -f "zt_b32.py" >/dev/null 2>&1; then echo -e "${M}● Base32 (:${LOCAL_PORT})${N}"
-  elif pgrep -f "zt_bin.py" >/dev/null 2>&1; then echo -e "${M}● Binario (:${LOCAL_PORT})${N}"
-  else echo -e "${S}○ Detenido${N}"; fi
+  if grep -qa "zt_b32.py" /proc/[0-9]*/cmdline 2>/dev/null; then
+    echo -e "${M}● Base32 (:${LOCAL_PORT})${N}"
+  elif grep -qa "zt_bin.py" /proc/[0-9]*/cmdline 2>/dev/null; then
+    echo -e "${M}● Binario (:${LOCAL_PORT})${N}"
+  else
+    echo -e "${S}○ Detenido${N}"
+  fi
 }
 
 generar_clientes() {
@@ -289,7 +293,7 @@ while true; do
   echo -e "  ${E}4${N} ${S}›${N} Detener puente y liberar puerto ${LOCAL_PORT}"
   echo -e "  ${S}0 › Salir${N}\n"
   echo -ne "  ${V}❯${N} "
-  read -r OP
+  read -r OP || exit 0
   case "$OP" in
     1)
       generar_clientes; termux-wake-lock 2>/dev/null || true; limpiar_local
@@ -302,9 +306,9 @@ while true; do
       python3 -u "$HOME/.zt_bin.py" "$VPS_IP" "$DOMAIN" "$LOCAL_PORT"
       ;;
     3)
-      echo -ne "\n  ${W}Nueva IP VPS ${S}[$VPS_IP]${W}: ${N}"; read -r NIP
+      echo -ne "\n  ${W}Nueva IP VPS ${S}[$VPS_IP]${W}: ${N}"; read -r NIP || exit 0
       [ -n "$NIP" ] && VPS_IP="$NIP"
-      echo -ne "  ${W}Nuevo Dominio NS ${S}[$DOMAIN]${W}: ${N}"; read -r NDOM
+      echo -ne "  ${W}Nuevo Dominio NS ${S}[$DOMAIN]${W}: ${N}"; read -r NDOM || exit 0
       [ -n "$NDOM" ] && DOMAIN="$NDOM"
       guardar_conf
       echo -e "  ${M}✔ Guardado: $VPS_IP / $DOMAIN${N}"
