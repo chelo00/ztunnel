@@ -11,6 +11,7 @@ S='\033[38;5;242m'
 W='\033[1;37m'
 
 CONF="$HOME/.ztunnel.conf"
+STATE="$HOME/.ztunnel.state"
 TOP="${S}╭─────────────────────────────────────────────${N}"
 MID="${S}├─────────────────────────────────────────────${N}"
 BOT="${S}╰─────────────────────────────────────────────${N}"
@@ -36,18 +37,26 @@ TCFG_EOF
 }
 
 limpiar_local() {
+  if [ -f "$STATE" ]; then
+    OLD_PID=$(cut -d: -f1 "$STATE" 2>/dev/null)
+    [ -n "$OLD_PID" ] && kill -9 "$OLD_PID" 2>/dev/null || true
+    rm -f "$STATE"
+  fi
   pkill -f "zt_b32.py|zt_bin.py|dns_wg_client.py|dns_wg_b32.py|dns_wg_bin.py" 2>/dev/null || true
   sleep 0.2
 }
 
 estado_puente() {
-  if grep -qa "zt_b32.py" /proc/[0-9]*/cmdline 2>/dev/null; then
-    echo -e "${M}● Base32 (:${LOCAL_PORT})${N}"
-  elif grep -qa "zt_bin.py" /proc/[0-9]*/cmdline 2>/dev/null; then
-    echo -e "${M}● Binario (:${LOCAL_PORT})${N}"
-  else
-    echo -e "${S}○ Detenido${N}"
+  if [ -f "$STATE" ]; then
+    local PID MODE
+    IFS=: read -r PID MODE < "$STATE"
+    if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+      echo -e "${M}● ${MODE} (:${LOCAL_PORT})${N}"
+      return
+    fi
+    rm -f "$STATE"
   fi
+  echo -e "${S}○ Detenido${N}"
 }
 
 generar_clientes() {
@@ -285,6 +294,21 @@ mostrar_header() {
   echo -e "$BOT"
 }
 
+ejecutar_puente() {
+  local MODO="$1" SCRIPT="$2"
+  generar_clientes
+  termux-wake-lock 2>/dev/null || true
+  limpiar_local
+  echo -e "\n  ${C}Iniciando ${MODO}... (Ctrl+C para detener)${N}\n"
+  python3 -u "$SCRIPT" "$VPS_IP" "$DOMAIN" "$LOCAL_PORT" &
+  local ZPID=$!
+  echo "${ZPID}:${MODO}" > "$STATE"
+  trap 'kill -9 $ZPID 2>/dev/null || true; rm -f "$STATE"; trap - INT TERM' INT TERM
+  wait "$ZPID" 2>/dev/null || true
+  rm -f "$STATE"
+  trap - INT TERM
+}
+
 while true; do
   mostrar_header
   echo -e "  ${C}1${N} ${S}›${N} ${W}Iniciar WG Base32 Turbo${N}   ${S}(VPS #1 · MTU 850)${N}"
@@ -295,16 +319,8 @@ while true; do
   echo -ne "  ${V}❯${N} "
   read -r OP || exit 0
   case "$OP" in
-    1)
-      generar_clientes; termux-wake-lock 2>/dev/null || true; limpiar_local
-      echo -e "\n  ${C}Iniciando Base32... (Ctrl+C para detener)${N}\n"
-      python3 -u "$HOME/.zt_b32.py" "$VPS_IP" "$DOMAIN" "$LOCAL_PORT"
-      ;;
-    2)
-      generar_clientes; termux-wake-lock 2>/dev/null || true; limpiar_local
-      echo -e "\n  ${C}Iniciando Binario... (Ctrl+C para detener)${N}\n"
-      python3 -u "$HOME/.zt_bin.py" "$VPS_IP" "$DOMAIN" "$LOCAL_PORT"
-      ;;
+    1) ejecutar_puente "Base32" "$HOME/.zt_b32.py" ;;
+    2) ejecutar_puente "Binario" "$HOME/.zt_bin.py" ;;
     3)
       echo -ne "\n  ${W}Nueva IP VPS ${S}[$VPS_IP]${W}: ${N}"; read -r NIP || exit 0
       [ -n "$NIP" ] && VPS_IP="$NIP"
