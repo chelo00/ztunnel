@@ -10,6 +10,7 @@ A='\033[38;5;221m'
 S='\033[38;5;242m'
 W='\033[1;37m'
 
+REPO_RAW="https://raw.githubusercontent.com/chelo00/ztunnel/main"
 CONF="$HOME/.ztunnel.conf"
 STATE="$HOME/.ztunnel.state"
 TOP="${S}╭─────────────────────────────────────────────${N}"
@@ -90,7 +91,7 @@ try:
     else:
         print("! Respuesta inesperada (verifica Opcion 1 en tu VPS).")
 except socket.timeout:
-    print("✖ Sin respuesta de la VPS en UDP 53.")
+    print("✖ Sin respuesta en UDP 53 (apaga Wi-Fi y activa Opcion 1 en la VPS).")
 ext.settimeout(None)
 
 wg_app = None
@@ -215,7 +216,7 @@ try:
     else:
         print("! Respuesta inesperada (verifica Opcion 2 en tu VPS).")
 except Exception:
-    print("✖ Sin respuesta de la VPS en UDP 53.")
+    print("✖ Sin respuesta en UDP 53 (apaga Wi-Fi y activa Opcion 2 en la VPS).")
 ext.settimeout(None)
 
 wg_app = None
@@ -314,7 +315,8 @@ while true; do
   echo -e "  ${C}1${N} ${S}›${N} ${W}Iniciar WG Base32 Turbo${N}   ${S}(VPS #1 · MTU 850)${N}"
   echo -e "  ${C}2${N} ${S}›${N} ${W}Iniciar WG Binario 1-a-1${N}  ${S}(VPS #2 · MTU 880)${N}"
   echo -e "  ${C}3${N} ${S}›${N} ${W}Cambiar IP VPS y Dominio${N}  ${S}(Guardado)${N}"
-  echo -e "  ${E}4${N} ${S}›${N} Detener puente y liberar puerto ${LOCAL_PORT}"
+  echo -e "  ${C}4${N} ${S}›${N} ${W}Actualizar desde GitHub${N}   ${S}(chelo00)${N}"
+  echo -e "  ${E}5${N} ${S}›${N} Detener puente y liberar puerto ${LOCAL_PORT}"
   echo -e "  ${S}0 › Salir${N}\n"
   echo -ne "  ${V}❯${N} "
   read -r OP || exit 0
@@ -331,6 +333,20 @@ while true; do
       sleep 1
       ;;
     4)
+      echo -e "\n  ${C}Descargando ultima version desde GitHub...${N}"
+      if curl -fsSL "$REPO_RAW/termux/ztunnel-termux.sh" -o "$PREFIX/bin/ztunnel.tmp"; then
+        mv "$PREFIX/bin/ztunnel.tmp" "$PREFIX/bin/ztunnel"
+        chmod +x "$PREFIX/bin/ztunnel"
+        echo -e "  ${M}✔ Actualizado. Reiniciando...${N}"
+        sleep 1
+        exec "$PREFIX/bin/ztunnel"
+      else
+        rm -f "$PREFIX/bin/ztunnel.tmp"
+        echo -e "  ${E}✖ Sin conexion a GitHub.${N}"
+        sleep 1
+      fi
+      ;;
+    5)
       limpiar_local
       echo -e "\n  ${M}✔ Puente detenido y puerto $LOCAL_PORT libre.${N}"
       sleep 1
