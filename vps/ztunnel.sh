@@ -259,7 +259,7 @@ def flush_down():
         batch = bytearray()
         while down_queue:
             nxt = down_queue[0]
-            if batch and len(batch) + 2 + len(nxt) > 1180:
+            if batch and len(batch) + 2 + len(nxt) > 1340:
                 break
             pkt = down_queue.popleft()
             batch.extend(len(pkt).to_bytes(2, "big") + pkt)
@@ -337,7 +337,7 @@ PY_B32_EOF
 
 instalar_wg_binario() {
   liberar_udp_53
-  preparar_wireguard 1050
+  preparar_wireguard 1280
   cat << 'PY_BIN_EOF' > /root/dns_wg_server.py
 from collections import deque
 import select, socket, time
@@ -389,7 +389,7 @@ def flush_down():
         batch = bytearray()
         while down_queue:
             nxt = down_queue[0]
-            if batch and len(batch) + 2 + len(nxt) > 1180:
+            if batch and len(batch) + 2 + len(nxt) > 1340:
                 break
             pkt = down_queue.popleft()
             batch.extend(len(pkt).to_bytes(2, "big") + pkt)
@@ -433,9 +433,9 @@ PY_BIN_EOF
   echo -e "\n$TOP"
   echo -e "${BAR}  ${M}✔ WireGuard + DNS Binario 1-a-1 activo${N}"
   echo -e "$MID"
-  echo -e "${BAR}  ${S}Puerto${N}    ${M}UDP 53 → WG 51820 (MTU 880)${N}"
+  echo -e "${BAR}  ${S}Puerto${N}    ${M}UDP 53 → WG 51820 (MTU 1280)${N}"
   echo -e "${BAR}  ${S}Termux${N}    Ejecuta ${C}ztunnel${N} → Opcion ${W}2${N}"
-  echo -e "${BAR}  ${S}WireGuard${N} Endpoint ${W}127.0.0.1:51820${N} | MTU ${W}880${N}"
+  echo -e "${BAR}  ${S}WireGuard${N} Endpoint ${W}127.0.0.1:51820${N} | MTU ${W}1280${N}"
   echo -e "$BOT"
 }
 

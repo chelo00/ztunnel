@@ -271,7 +271,7 @@ try:
     ext.sendto(ping_pkt, SERVER)
     r, _ = ext.recvfrom(4096)
     if unwrap_down(r).startswith(b"PONG:"):
-        print(f"✔ VPS Binario {VPS_IP} ({DOMAIN_STR}) OK en {int((time.time()-t0)*1000)} ms. Enciende WireGuard (MTU 880).")
+        print(f"✔ VPS Binario {VPS_IP} ({DOMAIN_STR}) OK en {int((time.time()-t0)*1000)} ms. Enciende WireGuard (MTU 1280).")
     else:
         print("! Respuesta inesperada (verifica Opcion 2 en tu VPS).")
 except Exception:
