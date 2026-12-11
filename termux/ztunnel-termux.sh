@@ -63,13 +63,45 @@ estado_puente() {
 generar_clientes() {
   cargar_conf
   cat << 'PY_T_B32' > "$HOME/.zt_b32.py"
-import base64, os, select, socket, struct, sys, time
+import base64, os, select, socket, struct, subprocess, sys, time
 
 VPS_IP = sys.argv[1]
 DOMAIN_STR = sys.argv[2]
 LOCAL_PORT = int(sys.argv[3])
-SERVER = (VPS_IP, 53)
+MODE = sys.argv[4] if len(sys.argv) > 4 else "direct"
 DOMAIN = b"".join(bytes([len(p)]) + p.encode() for p in DOMAIN_STR.strip(".").split(".")) + b"\x00"
+
+def is_ipv4(ip):
+    parts = ip.strip().split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        return all(0 <= int(p) <= 255 for p in parts) and not ip.startswith("127.")
+    except ValueError:
+        return False
+
+def get_dns_candidates():
+    cands = []
+    for prop in ("net.dns1", "net.dns2", "net.dns3", "net.dns4"):
+        try:
+            out = subprocess.check_output(["getprop", prop], stderr=subprocess.DEVNULL).decode().strip()
+            if is_ipv4(out) and out not in cands:
+                cands.append(out)
+        except Exception:
+            pass
+    try:
+        with open("/etc/resolv.conf") as f:
+            for line in f:
+                if line.startswith("nameserver"):
+                    ip = line.split()[1].strip()
+                    if is_ipv4(ip) and ip not in cands:
+                        cands.append(ip)
+    except Exception:
+        pass
+    for fb in ("200.118.2.90", "200.118.2.91", "190.157.8.33"):
+        if fb not in cands:
+            cands.append(fb)
+    return cands
 
 loc = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 loc.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4194304)
@@ -80,18 +112,43 @@ ext = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 ext.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4194304)
 ext.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4194304)
 
-t0 = time.time()
 ping_pkt = os.urandom(2) + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04ping" + DOMAIN + b"\x00\x10\x00\x01"
-ext.sendto(ping_pkt, SERVER)
-ext.settimeout(3.0)
-try:
-    pong, _ = ext.recvfrom(512)
-    if b"pong" in pong:
-        print(f"✔ VPS {VPS_IP} ({DOMAIN_STR}) OK en {int((time.time()-t0)*1000)} ms. Enciende WireGuard (MTU 850).")
+SERVER = (VPS_IP, 53)
+
+if MODE == "dns":
+    cands = get_dns_candidates()
+    found = None
+    ext.settimeout(2.0)
+    for dns_ip in cands:
+        print(f"Probando DNS operador {dns_ip} -> {DOMAIN_STR}...")
+        t0 = time.time()
+        try:
+            ext.sendto(ping_pkt, (dns_ip, 53))
+            pong, _ = ext.recvfrom(512)
+            if b"pong" in pong:
+                found = (dns_ip, 53)
+                print(f"✔ Tunel DNS activo via {dns_ip} ({int((time.time()-t0)*1000)} ms). Enciende WireGuard (MTU 850).")
+                break
+        except Exception:
+            pass
+    if found:
+        SERVER = found
     else:
-        print("! Respuesta inesperada (verifica Opcion 1 en tu VPS).")
-except socket.timeout:
-    print("✖ Sin respuesta en UDP 53 (apaga Wi-Fi y activa Opcion 1 en la VPS).")
+        SERVER = (cands[0], 53)
+        print(f"✖ Ningun DNS de operador respondio para {DOMAIN_STR}. Revisa que Opcion 1 este activa en la VPS y el Wi-Fi apagado.")
+else:
+    t0 = time.time()
+    ext.settimeout(3.0)
+    try:
+        ext.sendto(ping_pkt, SERVER)
+        pong, _ = ext.recvfrom(512)
+        if b"pong" in pong:
+            print(f"✔ VPS directa {VPS_IP} ({DOMAIN_STR}) OK en {int((time.time()-t0)*1000)} ms. Enciende WireGuard (MTU 850).")
+        else:
+            print("! Respuesta inesperada (verifica Opcion 1 en tu VPS).")
+    except socket.timeout:
+        print("✖ Sin respuesta directa en UDP 53 (en Tigo usa la Opcion 3).")
+
 ext.settimeout(None)
 
 wg_app = None
@@ -99,6 +156,8 @@ msg_id = 0
 last_rx = 0.0
 rx_ok = False
 inflight = {}
+chunk_sz = 30 if MODE == "dns" else 35
+ttl_wait = 1.2 if MODE == "dns" else 0.55
 
 def send_label(label_bytes, is_poll=False):
     txid = os.urandom(2)
@@ -109,7 +168,7 @@ def send_label(label_bytes, is_poll=False):
         inflight[txid] = time.time()
 
 def send_poll():
-    send_label(b"poll" + os.urandom(2).hex().encode(), is_poll=True)
+    send_label(b"poll" + os.urandom(3).hex().encode(), is_poll=True)
 
 def send_dns_frame(frame):
     b32 = base64.b32encode(frame).decode("ascii").rstrip("=").lower().encode()
@@ -118,12 +177,12 @@ def send_dns_frame(frame):
 while True:
     r, _, _ = select.select([loc, ext], [], [], 0.015)
     now = time.time()
-    for k in [k for k, ts in inflight.items() if now - ts > 0.55]:
+    for k in [k for k, ts in inflight.items() if now - ts > ttl_wait]:
         del inflight[k]
     if loc in r:
         data, addr = loc.recvfrom(2048)
         wg_app = addr
-        chunks = [data[i:i+35] for i in range(0, len(data), 35)] or [b""]
+        chunks = [data[i:i+chunk_sz] for i in range(0, len(data), chunk_sz)] or [b""]
         msg_id = (msg_id + 1) & 0xFFFF
         for idx, ch in enumerate(chunks):
             send_dns_frame(struct.pack("!HBB", msg_id, idx, len(chunks)) + ch)
@@ -147,7 +206,7 @@ while True:
                 if out and out != b"pong":
                     last_rx = now
                     if not rx_ok:
-                        print("● Tunel WireGuard Base32 conectado!")
+                        print("● Tunel WireGuard conectado y recibiendo datos!")
                         rx_ok = True
                     pos = 0
                     while pos + 2 <= len(out):
@@ -157,7 +216,7 @@ while True:
                             loc.sendto(bytes(out[pos:pos+plen]), wg_app)
                         pos += plen
     if wg_app and loc not in r:
-        target = 8 if (now - last_rx < 3.5) else 2
+        target = (10 if MODE == "dns" else 8) if (now - last_rx < 3.5) else 2
         sent = 0
         while len(inflight) < target and sent < 3:
             send_poll()
@@ -216,7 +275,7 @@ try:
     else:
         print("! Respuesta inesperada (verifica Opcion 2 en tu VPS).")
 except Exception:
-    print("✖ Sin respuesta en UDP 53 (apaga Wi-Fi y activa Opcion 2 en la VPS).")
+    print("✖ Sin respuesta directa en UDP 53.")
 ext.settimeout(None)
 
 wg_app = None
@@ -296,12 +355,12 @@ mostrar_header() {
 }
 
 ejecutar_puente() {
-  local MODO="$1" SCRIPT="$2"
+  local MODO="$1" SCRIPT="$2" ARG="$3"
   generar_clientes
   termux-wake-lock 2>/dev/null || true
   limpiar_local
   echo -e "\n  ${C}Iniciando ${MODO}... (Ctrl+C para detener)${N}\n"
-  python3 -u "$SCRIPT" "$VPS_IP" "$DOMAIN" "$LOCAL_PORT" &
+  python3 -u "$SCRIPT" "$VPS_IP" "$DOMAIN" "$LOCAL_PORT" "$ARG" &
   local ZPID=$!
   echo "${ZPID}:${MODO}" > "$STATE"
   trap 'kill -9 $ZPID 2>/dev/null || true; rm -f "$STATE"; trap - INT TERM' INT TERM
@@ -312,18 +371,20 @@ ejecutar_puente() {
 
 while true; do
   mostrar_header
-  echo -e "  ${C}1${N} ${S}›${N} ${W}Iniciar WG Base32 Turbo${N}   ${S}(VPS #1 · MTU 850)${N}"
-  echo -e "  ${C}2${N} ${S}›${N} ${W}Iniciar WG Binario 1-a-1${N}  ${S}(VPS #2 · MTU 880)${N}"
-  echo -e "  ${C}3${N} ${S}›${N} ${W}Cambiar IP VPS y Dominio${N}  ${S}(Guardado)${N}"
-  echo -e "  ${C}4${N} ${S}›${N} ${W}Actualizar desde GitHub${N}   ${S}(chelo00)${N}"
-  echo -e "  ${E}5${N} ${S}›${N} Detener puente y liberar puerto ${LOCAL_PORT}"
+  echo -e "  ${C}1${N} ${S}›${N} ${W}WG Base32 Directo${N}        ${S}(Movistar · VPS #1)${N}"
+  echo -e "  ${C}2${N} ${S}›${N} ${W}WG Binario 1-a-1 Directo${N}  ${S}(Movistar · VPS #2)${N}"
+  echo -e "  ${C}3${N} ${S}›${N} ${W}WG Base32 DNS Operador${N}   ${S}(Tigo · VPS #1)${N}"
+  echo -e "  ${C}4${N} ${S}›${N} ${W}Cambiar IP VPS y Dominio${N}  ${S}(Guardado)${N}"
+  echo -e "  ${C}5${N} ${S}›${N} ${W}Actualizar desde GitHub${N}   ${S}(chelo00)${N}"
+  echo -e "  ${E}6${N} ${S}›${N} Detener puente y liberar puerto ${LOCAL_PORT}"
   echo -e "  ${S}0 › Salir${N}\n"
   echo -ne "  ${V}❯${N} "
   read -r OP || exit 0
   case "$OP" in
-    1) ejecutar_puente "Base32" "$HOME/.zt_b32.py" ;;
-    2) ejecutar_puente "Binario" "$HOME/.zt_bin.py" ;;
-    3)
+    1) ejecutar_puente "Base32-Directo" "$HOME/.zt_b32.py" "direct" ;;
+    2) ejecutar_puente "Binario-Directo" "$HOME/.zt_bin.py" "direct" ;;
+    3) ejecutar_puente "Base32-TigoDNS" "$HOME/.zt_b32.py" "dns" ;;
+    4)
       echo -ne "\n  ${W}Nueva IP VPS ${S}[$VPS_IP]${W}: ${N}"; read -r NIP || exit 0
       [ -n "$NIP" ] && VPS_IP="$NIP"
       echo -ne "  ${W}Nuevo Dominio NS ${S}[$DOMAIN]${W}: ${N}"; read -r NDOM || exit 0
@@ -332,7 +393,7 @@ while true; do
       echo -e "  ${M}✔ Guardado: $VPS_IP / $DOMAIN${N}"
       sleep 1
       ;;
-    4)
+    5)
       echo -e "\n  ${C}Descargando ultima version desde GitHub...${N}"
       if curl -fsSL "$REPO_RAW/termux/ztunnel-termux.sh" -o "$PREFIX/bin/ztunnel.tmp"; then
         mv "$PREFIX/bin/ztunnel.tmp" "$PREFIX/bin/ztunnel"
@@ -346,7 +407,7 @@ while true; do
         sleep 1
       fi
       ;;
-    5)
+    6)
       limpiar_local
       echo -e "\n  ${M}✔ Puente detenido y puerto $LOCAL_PORT libre.${N}"
       sleep 1
