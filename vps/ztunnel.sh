@@ -661,6 +661,127 @@ ver_credenciales() {
   fi
 }
 
+
+st_ws_proxy() { systemctl is-active --quiet ws-proxy.service && echo "1" || echo "0"; }
+st_badvpn() { systemctl is-active --quiet badvpn-udpgw.service && echo "1" || echo "0"; }
+
+instalar_ws_proxy() {
+  systemctl disable --now ws80.service stunnel-443.service 2>/dev/null || true
+  cat << 'WSEOF' > /usr/local/bin/ws_proxy.py
+import os, socket, threading
+
+TARGET_HOST = "127.0.0.1"
+TARGET_PORT = 22
+PORTS = [int(x.strip()) for x in os.environ.get("WS_PORTS", "80,443").split(",") if x.strip()]
+RESPONSE = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+
+def pipe(src, dst):
+    try:
+        while True:
+            data = src.recv(8192)
+            if not data:
+                break
+            dst.sendall(data)
+    except Exception:
+        pass
+    finally:
+        for sock in (src, dst):
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+def handle_client(client):
+    try:
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        client.settimeout(5)
+        req = client.recv(4096)
+        if not req:
+            client.close()
+            return
+        client.sendall(RESPONSE)
+        client.settimeout(None)
+        upstream = socket.create_connection((TARGET_HOST, TARGET_PORT), timeout=5)
+        upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        upstream.settimeout(None)
+        threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
+        threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
+    except Exception:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+def serve_port(port):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", port))
+    srv.listen(256)
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=handle_client, args=(conn,), daemon=True).start()
+
+if __name__ == "__main__":
+    threads = [threading.Thread(target=serve_port, args=(x,), daemon=True) for x in PORTS]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+WSEOF
+  cat << 'SVCEOF' > /etc/systemd/system/ws-proxy.service
+[Unit]
+Description=Z-Tunnel Proxy HTTP/WS (TCP 80/443) a SSH
+After=network.target ssh.service
+
+[Service]
+Environment="WS_PORTS=80,443"
+ExecStart=/usr/bin/python3 -u /usr/local/bin/ws_proxy.py
+Restart=always
+RestartSec=1
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+SVCEOF
+  systemctl daemon-reload
+  systemctl enable --now ws-proxy.service
+  systemctl restart ws-proxy.service
+  echo -e "  ${M}✓ Proxy HTTP/WS activo en TCP 80 y 443${N}"
+  echo -e "  ${S}Payload Tigo:${N} ${W}PUT /HTTP/1.1[crlf]Host:[host][crlf]${N}"
+}
+
+instalar_badvpn() {
+  if [ ! -x /usr/local/bin/badvpn-udpgw ]; then
+    echo -e "  ${A}Compilando badvpn-udpgw...${N}"
+    apt-get update -qq && apt-get install -y -qq cmake build-essential git
+    rm -rf /tmp/badvpn
+    git clone --depth 1 https://github.com/ambrop72/badvpn.git /tmp/badvpn
+    mkdir -p /tmp/badvpn/build
+    cmake -S /tmp/badvpn -B /tmp/badvpn/build -DBUILD_NOTHING_BY_DEFAULT=1 -DBUILD_UDPGW=1
+    cmake --build /tmp/badvpn/build -j"$(nproc)"
+    cp /tmp/badvpn/build/udpgw/badvpn-udpgw /usr/local/bin/badvpn-udpgw
+    chmod +x /usr/local/bin/badvpn-udpgw
+    rm -rf /tmp/badvpn
+  fi
+  cat << 'SVCEOF' > /etc/systemd/system/badvpn-udpgw.service
+[Unit]
+Description=BadVPN UDPGW (puerto 7300)
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/badvpn-udpgw --listen-addr 127.0.0.1:7300 --max-clients 512 --max-connections-for-client 32
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+SVCEOF
+  systemctl daemon-reload
+  systemctl enable --now badvpn-udpgw.service
+  systemctl restart badvpn-udpgw.service
+  echo -e "  ${M}✓ BadVPN UDPGW activo en 127.0.0.1:7300${N}"
+}
+
 menu_protocolos() {
   while true; do
     mostrar_header
@@ -671,7 +792,9 @@ menu_protocolos() {
     printf "  ${C}4${N} ${S}›${N} %-26s %b\n" "Stunnel SSL (TCP 53/853)" "$(dot "$(st_stunnel)")"
     printf "  ${C}5${N} ${S}›${N} %-26s %b\n" "SSH Directo (TCP 53/853)" "$(dot "$(st_ssh_dir)")"
     printf "  ${C}6${N} ${S}›${N} %-26s %b\n" "Dropbear (TCP 2222)" "$(dot "$(st_drop)")"
-    echo -e "  ${E}7${N} ${S}›${N} Detener todos y liberar puertos"
+    printf "  ${C}7${N} ${S}›${N} %-26s %b\n" "Proxy HTTP/WS (TCP 80/443)" "$(dot "$(st_ws_proxy)")"
+    printf "  ${C}8${N} ${S}›${N} %-26s %b\n" "BadVPN UDPGW (UDP 7300)" "$(dot "$(st_badvpn)")"
+    echo -e "  ${E}9${N} ${S}›${N} Detener todos y liberar puertos"
     echo -e "  ${S}0 › Volver${N}\n"
     echo -ne "  ${V}❯${N} "
     read -r OP
@@ -682,7 +805,9 @@ menu_protocolos() {
       4) instalar_stunnel; pausa ;;
       5) instalar_ssh_directo; pausa ;;
       6) instalar_dropbear; echo -e "  ${M}✔ Dropbear activo en 127.0.0.1:2222${N}"; pausa ;;
-      7) liberar_udp_53; liberar_tcp_53_853; systemctl stop dropbear-tigo.service 2>/dev/null || true; echo -e "  ${M}✔ Puertos liberados.${N}"; pausa ;;
+      7) instalar_ws_proxy; pausa ;;
+      8) instalar_badvpn; pausa ;;
+      9) liberar_udp_53; liberar_tcp_53_853; systemctl stop dropbear-tigo.service ws-proxy.service badvpn-udpgw.service 2>/dev/null || true; echo -e "  ${M}✓ Puertos liberados.${N}"; pausa ;;
       0) return ;;
     esac
   done
