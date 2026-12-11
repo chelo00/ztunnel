@@ -233,8 +233,8 @@ wg.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4194304)
 wg.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4194304)
 
 client_addr = None
-tx_queue = deque(maxlen=64)
-down_queue = deque(maxlen=48)
+tx_queue = deque(maxlen=128)
+down_queue = deque(maxlen=64)
 reasm = {}
 
 def parse_qname(data):
@@ -252,14 +252,14 @@ def parse_qname(data):
 
 def flush_down():
     now = time.time()
-    while tx_queue and (now - tx_queue[0][0] > 0.65):
+    while tx_queue and (now - tx_queue[0][0] > 1.1):
         tx_queue.popleft()
     while client_addr and tx_queue and down_queue:
         _, txid, qsec = tx_queue.pop()
         batch = bytearray()
         while down_queue:
             nxt = down_queue[0]
-            if batch and len(batch) + 2 + len(nxt) > 720:
+            if batch and len(batch) + 2 + len(nxt) > 1180:
                 break
             pkt = down_queue.popleft()
             batch.extend(len(pkt).to_bytes(2, "big") + pkt)
@@ -337,7 +337,7 @@ PY_B32_EOF
 
 instalar_wg_binario() {
   liberar_udp_53
-  preparar_wireguard 880
+  preparar_wireguard 1050
   cat << 'PY_BIN_EOF' > /root/dns_wg_server.py
 from collections import deque
 import select, socket, time
@@ -355,8 +355,8 @@ wg = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 wg.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4194304)
 wg.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4194304)
 
-tx_queue = deque(maxlen=64)
-down_queue = deque(maxlen=48)
+tx_queue = deque(maxlen=128)
+down_queue = deque(maxlen=64)
 
 def parse_qname(data):
     i = 12
@@ -382,14 +382,14 @@ def send_dns(txid, qsec, payload, addr):
 
 def flush_down():
     now = time.time()
-    while tx_queue and (now - tx_queue[0][0] > 0.65):
+    while tx_queue and (now - tx_queue[0][0] > 1.1):
         tx_queue.popleft()
     while tx_queue and down_queue:
         _, addr, txid, qsec = tx_queue.pop()
         batch = bytearray()
         while down_queue:
             nxt = down_queue[0]
-            if batch and len(batch) + 2 + len(nxt) > 720:
+            if batch and len(batch) + 2 + len(nxt) > 1180:
                 break
             pkt = down_queue.popleft()
             batch.extend(len(pkt).to_bytes(2, "big") + pkt)

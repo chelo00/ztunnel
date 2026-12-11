@@ -175,7 +175,7 @@ def send_dns_frame(frame):
     send_label(b32, is_poll=False)
 
 while True:
-    r, _, _ = select.select([loc, ext], [], [], 0.015)
+    r, _, _ = select.select([loc, ext], [], [], 0.005)
     now = time.time()
     for k in [k for k, ts in inflight.items() if now - ts > ttl_wait]:
         del inflight[k]
@@ -215,10 +215,10 @@ while True:
                         if pos + plen <= len(out):
                             loc.sendto(bytes(out[pos:pos+plen]), wg_app)
                         pos += plen
-    if wg_app and loc not in r:
-        target = (10 if MODE == "dns" else 8) if (now - last_rx < 3.5) else 2
+    if wg_app:
+        target = (10 if MODE == "dns" else 22) if (now - last_rx < 3.5) else 2
         sent = 0
-        while len(inflight) < target and sent < 3:
+        while len(inflight) < target and sent < 8:
             send_poll()
             sent += 1
 PY_T_B32
@@ -297,7 +297,7 @@ def send_poll():
         pass
 
 while True:
-    r, _, _ = select.select([loc, ext], [], [], 0.02)
+    r, _, _ = select.select([loc, ext], [], [], 0.005)
     now = time.time()
     for k in [k for k, ts in inflight.items() if now - ts > 1.0]:
         del inflight[k]
@@ -335,8 +335,8 @@ while True:
                     pos += plen
     if wg_app:
         active = (now - last_rx < 2.5) or (now - last_tx < 2.5)
-        target = 8 if active else 1
-        gap = 0.012 if active else 0.45
+        target = 24 if active else 1
+        gap = 0.003 if active else 0.45
         if len(inflight) < target and (now - last_poll >= gap):
             send_poll()
 PY_T_BIN
