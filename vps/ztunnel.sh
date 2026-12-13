@@ -56,6 +56,7 @@ dot()    { [ "$1" = "1" ] && printf "${M}● ON ${N}" || printf "${S}○ OFF${N}
 
 st_wg_b32() { svc_on dns-wg.service && [ "$WG_MODE" = "base32" ] && echo 1 || echo 0; }
 st_wg_bin() { svc_on dns-wg.service && [ "$WG_MODE" = "binario" ] && echo 1 || echo 0; }
+st_wg_edns(){ svc_on dns-wg.service && [ "$WG_MODE" = "edns0" ] && echo 1 || echo 0; }
 st_dnstt()  { svc_on dnstt-tigo.service && echo 1 || echo 0; }
 st_stunnel(){ svc_on stunnel-tigo.service && echo 1 || echo 0; }
 st_drop()   { svc_on dropbear-tigo.service && echo 1 || echo 0; }
@@ -76,6 +77,7 @@ barra_ram() {
 lbl_udp53() {
   if [ "$(st_wg_b32)" = "1" ]; then echo -e "${M}:53 WG-Base32${N}"
   elif [ "$(st_wg_bin)" = "1" ]; then echo -e "${M}:53 WG-Binario${N}"
+  elif [ "$(st_wg_edns)" = "1" ]; then echo -e "${M}:53 WG-EDNS0/Push${N}"
   elif [ "$(st_dnstt)" = "1" ]; then echo -e "${M}:53 DNSTT${N}"
   elif ss -ulnp 2>/dev/null | grep -v '127.0.0.53' | grep -q ':53 '; then echo -e "${A}:53 Ocupado${N}"
   else echo -e "${S}Libre${N}"; fi
@@ -114,7 +116,7 @@ mostrar_header() {
   [ "$(st_bbr)" = "1" ] && BBR_DOT="${M}●${N}" || BBR_DOT="${S}○${N}"
 
   echo -e "$TOP"
-  echo -e "${BAR}  ${V}◈${N} ${W}Z-TUNNEL CORE${N}   ${S}·${N}   ${C}VPS Manager v3.0${N}"
+  echo -e "${BAR}  ${V}◈${N} ${W}Z-TUNNEL CORE${N}   ${S}·${N}   ${C}VPS Manager v3.2${N}"
   echo -e "$MID"
   echo -e "${BAR}  ${S}IP${N}   ${M}${VPS_IP}${N}      ${S}OS${N}   ${W}${OS_NAME}${N}"
   echo -e "${BAR}  ${S}NS${N}   ${A}${DOMAIN}${N}"
@@ -177,18 +179,51 @@ liberar_tcp_53_853() {
   sleep 0.4
 }
 
+aplicar_tuning_sistema() {
+  modprobe nf_conntrack >/dev/null 2>&1 || true
+  cat << 'SYS_EOF' > /etc/sysctl.d/99-dns-wg.conf
+net.core.rmem_max=8388608
+net.core.wmem_max=8388608
+net.core.somaxconn=65535
+net.netfilter.nf_conntrack_max=262144
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+net.ipv4.tcp_slow_start_after_idle=0
+net.ipv4.ip_forward=1
+SYS_EOF
+  sysctl -p /etc/sysctl.d/99-dns-wg.conf >/dev/null 2>&1 || true
+  mkdir -p /etc/security/limits.d
+  cat << 'LIM_EOF' > /etc/security/limits.d/99-ztunnel.conf
+* soft nofile 65536
+* hard nofile 65536
+root soft nofile 65536
+root hard nofile 65536
+LIM_EOF
+}
+
+migrar_wg_a_16() {
+  [ -f /etc/wireguard/wg0.conf ] || return 1
+  if grep -qE "10\.8\.0\.1/24|10\.8\.0\.0/24" /etc/wireguard/wg0.conf; then
+    sed -i 's|10\.8\.0\.1/24|10.8.0.1/16|g; s|10\.8\.0\.0/24|10.8.0.0/16|g' /etc/wireguard/wg0.conf
+    wg-quick down wg0 2>/dev/null || true
+    wg-quick up wg0 >/dev/null 2>&1 || true
+    return 0
+  fi
+  return 2
+}
+
 preparar_wireguard() {
   local MTU_VAL="$1"
+  command -v python3 >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq python3)
   [ -f /etc/wireguard/wg0.conf ] || regenerar_claves_wg "auto"
+  migrar_wg_a_16 >/dev/null 2>&1 || true
   if grep -q "^MTU =" /etc/wireguard/wg0.conf; then
     sed -i "s/^MTU = .*/MTU = $MTU_VAL/" /etc/wireguard/wg0.conf
   else
     sed -i "/^\[Interface\]/a MTU = $MTU_VAL" /etc/wireguard/wg0.conf
   fi
   grep -q "dport 443 -j REJECT" /etc/wireguard/wg0.conf || sed -i "/PostUp =/ s#\$#; iptables -I FORWARD -i wg0 -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable#" /etc/wireguard/wg0.conf
-  sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
-  sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
-  sysctl -w net.ipv4.tcp_slow_start_after_idle=0 >/dev/null 2>&1 || true
+  aplicar_tuning_sistema
   wg-quick down wg0 2>/dev/null || true
   wg-quick up wg0 >/dev/null 2>&1
 }
@@ -196,10 +231,13 @@ preparar_wireguard() {
 activar_svc_wg() {
   cat << 'WG_SVC_EOF' > /etc/systemd/system/dns-wg.service
 [Unit]
-Description=Z-Tunnel Puente DNS-WireGuard
-After=network.target wg-quick@wg0.service
+Description=Z-Tunnel Puente DNS-WireGuard Multi-Usuario (epoll + EDNS0 + Push)
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
 
 [Service]
+Type=simple
+LimitNOFILE=65536
 ExecStart=/usr/bin/python3 -u /root/dns_wg_server.py
 Restart=always
 RestartSec=1
@@ -209,33 +247,76 @@ WantedBy=multi-user.target
 WG_SVC_EOF
   systemctl daemon-reload
   systemctl enable --now dns-wg.service >/dev/null 2>&1
+  systemctl restart dns-wg.service >/dev/null 2>&1
   sleep 1
 }
 
-instalar_wg_base32() {
-  liberar_udp_53
-  preparar_wireguard 850
-  cat << 'PY_B32_EOF' > /root/dns_wg_server.py
+escribir_puente_wg() {
+  local MAX_BATCH_VAL="${1:-1280}"
+  cat << 'PY_WG_EOF' > /root/dns_wg_server.py
 from collections import deque
-import base64, select, socket, struct, time
+import base64, selectors, socket, struct, time
 
 VPS_IP = "__VPS_IP__"
 DOM_LABELS = [p.encode() for p in "__DOMAIN__".strip(".").split(".")]
 N_DOM = len(DOM_LABELS)
+MAX_BATCH = __MAX_BATCH__
+IDLE_TIMEOUT = 180.0
+MAX_SESSIONS = 10000
 
 ext = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-ext.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4194304)
-ext.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4194304)
+ext.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8388608)
+ext.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8388608)
 ext.bind((VPS_IP, 53))
+ext.setblocking(False)
 
-wg = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-wg.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4194304)
-wg.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4194304)
+sel = selectors.DefaultSelector()
+sel.register(ext, selectors.EVENT_READ, None)
 
-client_addr = None
-tx_queue = deque(maxlen=128)
-down_queue = deque(maxlen=64)
-reasm = {}
+sessions = {}
+stats = {"raw": 0, "bup": 0, "b32": 0, "normal": 0, "push": 0}
+last_log = time.time()
+
+class Session:
+    __slots__ = ("addr", "wg", "last_seen", "last_tx", "push_active", "tx_queue", "down_queue", "reasm")
+    def __init__(self, addr, now):
+        self.addr = addr
+        self.wg = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.wg.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+        self.wg.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+        self.wg.bind(("127.0.0.1", 0))
+        self.wg.setblocking(False)
+        self.last_seen = now
+        self.last_tx = None
+        self.push_active = False
+        self.tx_queue = deque(maxlen=128)
+        self.down_queue = deque(maxlen=128)
+        self.reasm = {}
+
+def close_session(addr):
+    sess = sessions.pop(addr, None)
+    if sess:
+        try:
+            sel.unregister(sess.wg)
+        except Exception:
+            pass
+        try:
+            sess.wg.close()
+        except Exception:
+            pass
+
+def get_session(addr, now):
+    sess = sessions.get(addr)
+    if sess is not None:
+        sess.last_seen = now
+        return sess
+    if len(sessions) >= MAX_SESSIONS:
+        oldest = min(sessions.items(), key=lambda kv: kv[1].last_seen)[0]
+        close_session(oldest)
+    sess = Session(addr, now)
+    sessions[addr] = sess
+    sel.register(sess.wg, selectors.EVENT_READ, sess)
+    return sess
 
 def parse_qname(data):
     idx = 12
@@ -250,129 +331,34 @@ def parse_qname(data):
         idx += 1 + ln
     return [], -1
 
-def flush_down():
-    now = time.time()
-    while tx_queue and (now - tx_queue[0][0] > 1.1):
-        tx_queue.popleft()
-    while client_addr and tx_queue and down_queue:
-        _, txid, qsec = tx_queue.pop()
-        batch = bytearray()
-        while down_queue:
-            nxt = down_queue[0]
-            if batch and len(batch) + 2 + len(nxt) > 1340:
-                break
-            pkt = down_queue.popleft()
-            batch.extend(len(pkt).to_bytes(2, "big") + pkt)
-        rdata = b"".join(bytes([len(batch[i:i+250])]) + batch[i:i+250] for i in range(0, len(batch), 250))
-        hdr = txid + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + qsec
-        ans = b"\xc0\x0c\x00\x10\x00\x01\x00\x00\x00\x00" + len(rdata).to_bytes(2, "big") + rdata
-        try:
-            ext.sendto(hdr + ans, client_addr)
-        except OSError:
-            pass
+def is_opt_record(data, pos):
+    return (
+        struct.unpack("!H", data[10:12])[0] > 0
+        and pos + 11 <= len(data)
+        and data[pos] == 0
+        and data[pos+1:pos+3] == b"\x00\x29"
+    )
 
-while True:
-    r, _, _ = select.select([ext, wg], [], [], 2.0)
-    now = time.time()
-    for k in [k for k, v in reasm.items() if now - v[0] > 4.0]:
-        del reasm[k]
-    if ext in r:
-        try:
-            data, addr = ext.recvfrom(2048)
-        except OSError:
-            continue
-        labels, end_q = parse_qname(data)
-        if end_q > 12 and end_q + 4 <= len(data) and labels[-N_DOM:] == DOM_LABELS:
-            client_addr = addr
-            txid = data[:2]
-            qsec = data[12:end_q+4]
-            if len(labels) == N_DOM + 1 and labels[0] == b"ping":
-                hdr = txid + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + qsec
-                ans = b"\xc0\x0c\x00\x10\x00\x01\x00\x00\x00\x00\x00\x05\x04pong"
-                ext.sendto(hdr + ans, addr)
-            else:
-                tx_queue.append((now, txid, qsec))
-                if len(labels) == N_DOM + 1 and not labels[0].startswith(b"poll"):
-                    b32 = labels[0].decode("ascii", "ignore").upper()
-                    b32 += "=" * ((-len(b32)) % 8)
-                    try:
-                        frame = base64.b32decode(b32)
-                        if len(frame) >= 4:
-                            mid, idx, tot = struct.unpack("!HBB", frame[:4])
-                            pay = frame[4:]
-                            if tot == 1:
-                                wg.sendto(pay, ("127.0.0.1", 51820))
-                            elif 1 < tot <= 200:
-                                entry = reasm.setdefault((addr, mid), [now, {}])
-                                entry[0] = now
-                                entry[1][idx] = pay
-                                if len(entry[1]) == tot:
-                                    full = b"".join(entry[1][i] for i in range(tot))
-                                    del reasm[(addr, mid)]
-                                    wg.sendto(full, ("127.0.0.1", 51820))
-                    except Exception:
-                        pass
-                flush_down()
-    if wg in r:
-        try:
-            pkt, _ = wg.recvfrom(2048)
-        except OSError:
-            continue
-        down_queue.append(pkt)
-        flush_down()
-PY_B32_EOF
-  sed -i "s/__VPS_IP__/$VPS_IP/g; s/__DOMAIN__/$DOMAIN/g" /root/dns_wg_server.py
-  WG_MODE="base32"
-  guardar_conf
-  activar_svc_wg
-  echo -e "\n$TOP"
-  echo -e "${BAR}  ${M}✔ WireGuard + DNS Base32 Turbo activo${N}"
-  echo -e "$MID"
-  echo -e "${BAR}  ${S}Puerto${N}    ${M}UDP 53 → WG 51820 (MTU 850)${N}"
-  echo -e "${BAR}  ${S}Dominio${N}   ${A}$DOMAIN${N}"
-  echo -e "${BAR}  ${S}Termux${N}    Ejecuta ${C}ztunnel${N} → Opcion ${W}1${N}"
-  echo -e "${BAR}  ${S}WireGuard${N} Endpoint ${W}127.0.0.1:51820${N} | MTU ${W}850${N}"
-  echo -e "$BOT"
-}
+def extract_opt(data, pos):
+    if pos + 11 > len(data) or data[pos] != 0:
+        return None
+    rtype, _, _, rdlen = struct.unpack("!HH4sH", data[pos+1:pos+11])
+    end = pos + 11 + rdlen
+    if rtype != 41 or end > len(data):
+        return None
+    p = pos + 11
+    while p + 4 <= end:
+        code, olen = struct.unpack("!HH", data[p:p+4])
+        p += 4
+        if p + olen > end:
+            return None
+        if code == 65001:
+            return data[p:p+olen]
+        p += olen
+    return None
 
-instalar_wg_binario() {
-  liberar_udp_53
-  preparar_wireguard 1280
-  cat << 'PY_BIN_EOF' > /root/dns_wg_server.py
-from collections import deque
-import select, socket, time
-
-VPS_IP = "__VPS_IP__"
-DOM_LABELS = [p.encode() for p in "__DOMAIN__".strip(".").split(".")]
-N_DOM = len(DOM_LABELS)
-
-ext = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-ext.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4194304)
-ext.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4194304)
-ext.bind((VPS_IP, 53))
-
-wg = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-wg.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4194304)
-wg.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4194304)
-
-tx_queue = deque(maxlen=128)
-down_queue = deque(maxlen=64)
-
-def parse_qname(data):
-    i = 12
-    labels = []
-    while i < len(data):
-        ln = data[i]
-        if ln == 0:
-            return labels, i + 1
-        if ln > 63 or i + 1 + ln > len(data):
-            return [], -1
-        labels.append(data[i+1:i+1+ln])
-        i += 1 + ln
-    return [], -1
-
-def send_dns(txid, qsec, payload, addr):
-    rdata = b"".join(bytes([len(payload[i:i+250])]) + payload[i:i+250] for i in range(0, len(payload), 250))
+def send_txt(txid, qsec, payload_bytes, addr):
+    rdata = bytes([len(payload_bytes)]) + payload_bytes
     hdr = txid + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + qsec
     ans = b"\xc0\x0c\x00\x10\x00\x01\x00\x00\x00\x00" + len(rdata).to_bytes(2, "big") + rdata
     try:
@@ -380,62 +366,187 @@ def send_dns(txid, qsec, payload, addr):
     except OSError:
         pass
 
-def flush_down():
-    now = time.time()
-    while tx_queue and (now - tx_queue[0][0] > 1.1):
-        tx_queue.popleft()
-    while tx_queue and down_queue:
-        _, addr, txid, qsec = tx_queue.pop()
+def flush_down(sess, now):
+    while sess.tx_queue and (now - sess.tx_queue[0][0] > 1.5):
+        sess.tx_queue.popleft()
+    while sess.down_queue:
+        if sess.tx_queue:
+            _, txid, qsec = sess.tx_queue.pop()
+            stats["normal"] += 1
+        elif sess.push_active and sess.last_tx and (now - sess.last_tx[0] <= 12.0):
+            _, txid, qsec = sess.last_tx
+            stats["push"] += 1
+        else:
+            break
         batch = bytearray()
-        while down_queue:
-            nxt = down_queue[0]
-            if batch and len(batch) + 2 + len(nxt) > 1340:
+        while sess.down_queue:
+            nxt = sess.down_queue[0]
+            if batch and len(batch) + 2 + len(nxt) > MAX_BATCH:
                 break
-            pkt = down_queue.popleft()
+            pkt = sess.down_queue.popleft()
             batch.extend(len(pkt).to_bytes(2, "big") + pkt)
-        send_dns(txid, qsec, bytes(batch), addr)
+        rdata = b"".join(bytes([len(batch[i:i+250])]) + batch[i:i+250] for i in range(0, len(batch), 250))
+        hdr = txid + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + qsec
+        ans = b"\xc0\x0c\x00\x10\x00\x01\x00\x00\x00\x00" + len(rdata).to_bytes(2, "big") + rdata
+        try:
+            ext.sendto(hdr + ans, sess.addr)
+        except BlockingIOError:
+            break
+        except OSError:
+            break
 
 while True:
-    r, _, _ = select.select([ext, wg], [], [], 1.0)
+    events = sel.select(timeout=1.0)
     now = time.time()
-    if ext in r:
-        try:
-            data, addr = ext.recvfrom(4096)
-        except OSError:
-            continue
-        labels, end_q = parse_qname(data)
-        if end_q > 12 and end_q + 4 <= len(data) and labels[-N_DOM:] == DOM_LABELS:
-            txid = data[:2]
-            qsec = data[12:end_q+4]
-            extra = data[end_q+4:]
-            if labels and labels[0] == b"ping":
-                send_dns(txid, qsec, f"PONG:{len(extra)}".encode(), addr)
+    for key, _ in events:
+        if key.data is None:
+            for _ in range(256):
+                try:
+                    data, addr = ext.recvfrom(4096)
+                except (BlockingIOError, OSError):
+                    break
+                labels, end_q = parse_qname(data)
+                if end_q > 12 and end_q + 4 <= len(data) and labels[-N_DOM:] == DOM_LABELS:
+                    txid = data[:2]
+                    qsec = data[12:end_q+4]
+                    extra = data[end_q+4:]
+                    lbl = labels[0] if len(labels) == N_DOM + 1 else b""
+                    if lbl == b"ping":
+                        resp = f"PONG:{len(extra)}".encode() if (extra and not is_opt_record(data, end_q + 4)) else b"pong"
+                        send_txt(txid, qsec, resp, addr)
+                        continue
+                    if lbl == b"bping":
+                        pay = extract_opt(data, end_q + 4)
+                        resp = f"ok:{len(pay)}".encode() if pay is not None else b"noopt"
+                        send_txt(txid, qsec, resp, addr)
+                        continue
+                    sess = get_session(addr, now)
+                    if lbl == b"b":
+                        sess.push_active = True
+                        sess.last_tx = (now, txid, qsec)
+                        pay = extract_opt(data, end_q + 4)
+                        if pay:
+                            sess.wg.sendto(pay, ("127.0.0.1", 51820))
+                            stats["bup"] += 1
+                    elif lbl == b"bn":
+                        sess.push_active = False
+                        sess.tx_queue.append((now, txid, qsec))
+                        sess.last_tx = (now, txid, qsec)
+                        pay = extract_opt(data, end_q + 4)
+                        if pay:
+                            sess.wg.sendto(pay, ("127.0.0.1", 51820))
+                            stats["bup"] += 1
+                    elif lbl == b"keep":
+                        sess.push_active = True
+                        sess.last_tx = (now, txid, qsec)
+                    elif extra and not is_opt_record(data, end_q + 4):
+                        if lbl.startswith(b"poll"):
+                            sess.push_active = False
+                        sess.tx_queue.append((now, txid, qsec))
+                        sess.last_tx = (now, txid, qsec)
+                        sess.wg.sendto(extra, ("127.0.0.1", 51820))
+                        stats["raw"] += 1
+                    else:
+                        if lbl.startswith(b"poll"):
+                            sess.push_active = False
+                        sess.tx_queue.append((now, txid, qsec))
+                        sess.last_tx = (now, txid, qsec)
+                        if lbl and not lbl.startswith(b"poll"):
+                            b32 = lbl.decode("ascii", "ignore").upper()
+                            b32 += "=" * ((-len(b32)) % 8)
+                            try:
+                                frame = base64.b32decode(b32)
+                                if len(frame) >= 4:
+                                    mid, idx, tot = struct.unpack("!HBB", frame[:4])
+                                    pay = frame[4:]
+                                    if tot == 1:
+                                        sess.wg.sendto(pay, ("127.0.0.1", 51820))
+                                        stats["b32"] += 1
+                                    elif 1 < tot <= 200:
+                                        entry = sess.reasm.setdefault(mid, [now, {}])
+                                        entry[0] = now
+                                        entry[1][idx] = pay
+                                        if len(entry[1]) == tot:
+                                            full = b"".join(entry[1][i] for i in range(tot))
+                                            del sess.reasm[mid]
+                                            sess.wg.sendto(full, ("127.0.0.1", 51820))
+                                            stats["b32"] += 1
+                            except Exception:
+                                pass
+                    if sess.down_queue:
+                        flush_down(sess, now)
+        else:
+            sess = key.data
+            for _ in range(64):
+                try:
+                    pkt, _ = sess.wg.recvfrom(4096)
+                except (BlockingIOError, OSError):
+                    break
+                sess.down_queue.append(pkt)
+            if sess.down_queue:
+                flush_down(sess, now)
+    if now - last_log >= 15.0:
+        for a, s in list(sessions.items()):
+            if now - s.last_seen > IDLE_TIMEOUT:
+                close_session(a)
             else:
-                if extra:
-                    try:
-                        wg.sendto(extra, ("127.0.0.1", 51820))
-                    except OSError:
-                        pass
-                tx_queue.append((now, addr, txid, qsec))
-                flush_down()
-    if wg in r:
-        try:
-            pkt, _ = wg.recvfrom(4096)
-        except OSError:
-            continue
-        down_queue.append(pkt)
-        flush_down()
-PY_BIN_EOF
-  sed -i "s/__VPS_IP__/$VPS_IP/g; s/__DOMAIN__/$DOMAIN/g" /root/dns_wg_server.py
+                for mk in [k for k, v in s.reasm.items() if now - v[0] > 4.0]:
+                    del s.reasm[mk]
+        if any(stats.values()):
+            print(f"clients={len(sessions)} raw={stats['raw']} bup={stats['bup']} b32={stats['b32']} normal={stats['normal']} push={stats['push']}", flush=True)
+            for k in stats:
+                stats[k] = 0
+        last_log = now
+PY_WG_EOF
+  sed -i "s|__VPS_IP__|$VPS_IP|g; s|__DOMAIN__|$DOMAIN|g; s|__MAX_BATCH__|$MAX_BATCH_VAL|g" /root/dns_wg_server.py
+}
+
+instalar_wg_base32() {
+  liberar_udp_53
+  preparar_wireguard 850
+  escribir_puente_wg 950
+  WG_MODE="base32"
+  guardar_conf
+  activar_svc_wg
+  echo -e "\n$TOP"
+  echo -e "${BAR}  ${M}✔ WG + DNS Base32 Multi-Usuario activo${N}"
+  echo -e "$MID"
+  echo -e "${BAR}  ${S}Puerto${N}    ${M}UDP 53 → WG 51820 (MTU 850 | /16)${N}"
+  echo -e "${BAR}  ${S}Dominio${N}   ${A}$DOMAIN${N}"
+  echo -e "${BAR}  ${S}Compat.${N}   Base32, Binario 1-a-1 y EDNS0/Push"
+  echo -e "$BOT"
+}
+
+instalar_wg_binario() {
+  liberar_udp_53
+  preparar_wireguard 880
+  escribir_puente_wg 1050
   WG_MODE="binario"
   guardar_conf
   activar_svc_wg
   echo -e "\n$TOP"
-  echo -e "${BAR}  ${M}✔ WireGuard + DNS Binario 1-a-1 activo${N}"
+  echo -e "${BAR}  ${M}✔ WG + DNS Binario 1-a-1 Multi-Usuario activo${N}"
   echo -e "$MID"
-  echo -e "${BAR}  ${S}Puerto${N}    ${M}UDP 53 → WG 51820 (MTU 1280)${N}"
-  echo -e "${BAR}  ${S}Termux${N}    Ejecuta ${C}ztunnel${N} → Opcion ${W}2${N}"
-  echo -e "${BAR}  ${S}WireGuard${N} Endpoint ${W}127.0.0.1:51820${N} | MTU ${W}1280${N}"
+  echo -e "${BAR}  ${S}Puerto${N}    ${M}UDP 53 → WG 51820 (MTU 880 | /16)${N}"
+  echo -e "${BAR}  ${S}Dominio${N}   ${A}$DOMAIN${N}"
+  echo -e "${BAR}  ${S}Compat.${N}   Binario 1-a-1, EDNS0/Push y Base32"
+  echo -e "$BOT"
+}
+
+instalar_wg_edns0() {
+  liberar_udp_53
+  preparar_wireguard 1220
+  escribir_puente_wg 1280
+  WG_MODE="edns0"
+  guardar_conf
+  activar_svc_wg
+  echo -e "\n$TOP"
+  echo -e "${BAR}  ${M}✔ WG + DNS EDNS0/Push Multi-Usuario activo${N}"
+  echo -e "$MID"
+  echo -e "${BAR}  ${S}Puerto${N}    ${M}UDP 53 → WG 51820 (MTU 1220 | /16)${N}"
+  echo -e "${BAR}  ${S}Dominio${N}   ${A}$DOMAIN${N}"
+  echo -e "${BAR}  ${S}Z-Tunnel${N}  Binario EDNS0 + Push ON | MTU ${W}1220${N}"
+  echo -e "${BAR}  ${S}Compat.${N}   EDNS0/Push, Binario 1-a-1 y Base32"
   echo -e "$BOT"
 }
 
@@ -587,38 +698,73 @@ regenerar_claves_dnstt() {
   echo -e "  ${C}$(cat /etc/dnstt/server.pub)${N}"
 }
 
+recargar_wg_en_vivo() {
+  if ip link show wg0 >/dev/null 2>&1; then
+    wg syncconf wg0 <(wg-quick strip wg0) 2>/dev/null || { wg-quick down wg0 2>/dev/null || true; wg-quick up wg0 >/dev/null 2>&1; }
+  else
+    wg-quick up wg0 >/dev/null 2>&1 || true
+  fi
+}
+
+siguiente_ip_wg() {
+  python3 - << 'IP_EOF'
+import re
+used = {"10.8.0.1"}
+try:
+    with open("/etc/wireguard/wg0.conf", "r") as f:
+        for m in re.findall(r"10\.8\.\d+\.\d+", f.read()):
+            used.add(m)
+except FileNotFoundError:
+    pass
+for o3 in range(0, 256):
+    for o4 in range(1, 255):
+        ip = f"10.8.{o3}.{o4}"
+        if ip not in used:
+            print(ip)
+            raise SystemExit(0)
+raise SystemExit(1)
+IP_EOF
+}
+
+wg_pubkey_servidor() {
+  awk -F'= ' '/^PrivateKey/{print $2; exit}' /etc/wireguard/wg0.conf 2>/dev/null | wg pubkey 2>/dev/null
+}
+
 regenerar_claves_wg() {
   local MODO="${1:-manual}"
-  command -v wg >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq wireguard)
-  mkdir -p /etc/wireguard
+  command -v wg >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq wireguard iptables)
+  mkdir -p /etc/wireguard/clients
   local S_PRIV S_PUB C_PRIV C_PUB WAN_IF MTU_CUR
   S_PRIV=$(wg genkey); S_PUB=$(echo "$S_PRIV" | wg pubkey)
   C_PRIV=$(wg genkey); C_PUB=$(echo "$C_PRIV" | wg pubkey)
   WAN_IF=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
   [ -z "$WAN_IF" ] && WAN_IF="eth0"
   MTU_CUR=$(awk -F'= ' '/^MTU/{print $2}' /etc/wireguard/wg0.conf 2>/dev/null)
-  [ -z "$MTU_CUR" ] && MTU_CUR="850"
+  [ -z "$MTU_CUR" ] && MTU_CUR="1220"
 
   wg-quick down wg0 2>/dev/null || true
+  rm -f /etc/wireguard/clients/*.conf 2>/dev/null || true
   cat << WG_CONF > /etc/wireguard/wg0.conf
 [Interface]
-Address = 10.8.0.1/24
+Address = 10.8.0.1/16
 ListenPort = 51820
 PrivateKey = $S_PRIV
 MTU = $MTU_CUR
-PostUp = sysctl -w net.ipv4.ip_forward=1; iptables -I FORWARD 1 -i wg0 -j ACCEPT; iptables -I FORWARD 1 -o wg0 -j ACCEPT; iptables -t nat -C POSTROUTING -s 10.8.0.0/24 -o $WAN_IF -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.8.0.0/24 -o $WAN_IF -j MASQUERADE; iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; iptables -I FORWARD -i wg0 -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
+PostUp = sysctl -w net.ipv4.ip_forward=1; iptables -I FORWARD 1 -i wg0 -j ACCEPT; iptables -I FORWARD 1 -o wg0 -j ACCEPT; iptables -t nat -C POSTROUTING -s 10.8.0.0/16 -o $WAN_IF -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.8.0.0/16 -o $WAN_IF -j MASQUERADE; iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; iptables -I FORWARD -i wg0 -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
 PostDown = iptables -D FORWARD -i wg0 -j ACCEPT; iptables -D FORWARD -o wg0 -j ACCEPT; iptables -D FORWARD -i wg0 -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
 
+# BEGIN_CLIENT principal
 [Peer]
 PublicKey = $C_PUB
 AllowedIPs = 10.8.0.2/32
+# END_CLIENT principal
 WG_CONF
   chmod 600 /etc/wireguard/wg0.conf
 
-  cat << CLI_CONF > /etc/wireguard/cliente-ztunnel.conf
+  cat << CLI_CONF > /etc/wireguard/clients/principal.conf
 [Interface]
 PrivateKey = $C_PRIV
-Address = 10.8.0.2/24
+Address = 10.8.0.2/32
 DNS = 1.1.1.1, 8.8.8.8
 MTU = $MTU_CUR
 
@@ -626,15 +772,189 @@ MTU = $MTU_CUR
 PublicKey = $S_PUB
 AllowedIPs = 0.0.0.0/0
 Endpoint = 127.0.0.1:51820
-PersistentKeepalive = 15
 CLI_CONF
-  chmod 600 /etc/wireguard/cliente-ztunnel.conf
+  cp /etc/wireguard/clients/principal.conf /etc/wireguard/cliente-ztunnel.conf
+  chmod 600 /etc/wireguard/clients/principal.conf /etc/wireguard/cliente-ztunnel.conf
+  aplicar_tuning_sistema
   wg-quick up wg0 >/dev/null 2>&1
 
   if [ "$MODO" != "auto" ]; then
-    echo -e "\n  ${M}✔ Claves WireGuard regeneradas. Perfil cliente:${N}\n"
-    cat /etc/wireguard/cliente-ztunnel.conf
+    echo -e "\n  ${M}✔ Claves WireGuard regeneradas en subred /16. Cliente 'principal':${N}\n"
+    cat /etc/wireguard/clients/principal.conf
   fi
+}
+
+crear_cliente_wg() {
+  command -v wg >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq wireguard iptables)
+  [ -f /etc/wireguard/wg0.conf ] || regenerar_claves_wg "auto"
+  migrar_wg_a_16 >/dev/null 2>&1 || true
+  mkdir -p /etc/wireguard/clients
+
+  echo -ne "  ${W}Nombre del cliente (sin espacios): ${N}"
+  read -r RAW_NAME
+  local CLI_NAME
+  CLI_NAME=$(echo "$RAW_NAME" | tr -cd 'A-Za-z0-9_-')
+  if [ -z "$CLI_NAME" ]; then
+    echo -e "  ${E}✖ Nombre invalido.${N}"
+    return
+  fi
+  if [ -f "/etc/wireguard/clients/${CLI_NAME}.conf" ] || grep -q "^# BEGIN_CLIENT ${CLI_NAME}$" /etc/wireguard/wg0.conf; then
+    echo -e "  ${E}✖ Ya existe un cliente llamado '$CLI_NAME'.${N}"
+    return
+  fi
+
+  local IP_CLI C_PRIV C_PUB S_PUB MTU_CUR
+  IP_CLI=$(siguiente_ip_wg)
+  if [ -z "$IP_CLI" ]; then
+    echo -e "  ${E}✖ No hay IPs disponibles en 10.8.0.0/16.${N}"
+    return
+  fi
+  C_PRIV=$(wg genkey)
+  C_PUB=$(echo "$C_PRIV" | wg pubkey)
+  S_PUB=$(wg_pubkey_servidor)
+  MTU_CUR=$(awk -F'= ' '/^MTU/{print $2}' /etc/wireguard/wg0.conf 2>/dev/null)
+  [ -z "$MTU_CUR" ] && MTU_CUR="1220"
+
+  cat << PEER_EOF >> /etc/wireguard/wg0.conf
+
+# BEGIN_CLIENT $CLI_NAME
+[Peer]
+PublicKey = $C_PUB
+AllowedIPs = ${IP_CLI}/32
+# END_CLIENT $CLI_NAME
+PEER_EOF
+
+  cat << CLI_EOF > "/etc/wireguard/clients/${CLI_NAME}.conf"
+[Interface]
+PrivateKey = $C_PRIV
+Address = ${IP_CLI}/32
+DNS = 1.1.1.1, 8.8.8.8
+MTU = $MTU_CUR
+
+[Peer]
+PublicKey = $S_PUB
+AllowedIPs = 0.0.0.0/0
+Endpoint = 127.0.0.1:51820
+CLI_EOF
+  chmod 600 "/etc/wireguard/clients/${CLI_NAME}.conf"
+  recargar_wg_en_vivo
+
+  echo -e "\n$TOP"
+  echo -e "${BAR}  ${M}✔ Cliente '$CLI_NAME' creado en vivo (sin cortes)${N}"
+  echo -e "$MID"
+  echo -e "${BAR}  ${S}IP VPS${N}      ${M}$VPS_IP${N}  |  ${S}NS${N} ${A}$DOMAIN${N}"
+  echo -e "${BAR}  ${S}IP Cliente${N}  ${W}${IP_CLI}/32${N}  |  ${S}MTU${N} ${W}$MTU_CUR${N}"
+  echo -e "${BAR}  ${S}Privada Cli${N} ${C}$C_PRIV${N}"
+  echo -e "${BAR}  ${S}Publica VPS${N} ${C}$S_PUB${N}"
+  echo -e "$BOT\n"
+  cat "/etc/wireguard/clients/${CLI_NAME}.conf"
+}
+
+listar_clientes_wg() {
+  local TOTAL_PEERS
+  TOTAL_PEERS=$(grep -c '^\[Peer\]' /etc/wireguard/wg0.conf 2>/dev/null || echo 0)
+  echo -e "\n  ${C}Subred activa:${N} $(awk -F'= ' '/^Address/{print $2; exit}' /etc/wireguard/wg0.conf 2>/dev/null)  ${S}(Peers totales: ${M}${TOTAL_PEERS}${S})${N}"
+  echo -e "  ${C}Clientes guardados en /etc/wireguard/clients:${N}"
+  local f name ip_c found=0
+  for f in /etc/wireguard/clients/*.conf; do
+    [ -f "$f" ] || continue
+    found=1
+    name=$(basename "$f" .conf)
+    ip_c=$(awk -F'= ' '/^Address/{print $2; exit}' "$f")
+    printf "   • %-18s %s\n" "$name" "$ip_c"
+  done
+  [ "$found" = "0" ] && echo -e "   ${S}(Sin archivos en /etc/wireguard/clients; los peers previos siguen en wg0.conf)${N}"
+  echo -e "\n  ${C}Conexiones activas (wg show):${N}"
+  wg show wg0 latest-handshakes 2>/dev/null | awk '$2>0 {print "   • Peer " substr($1,1,12) "... (activo)"}' || echo -e "   ${S}WireGuard apagado.${N}"
+}
+
+ver_cliente_wg() {
+  mkdir -p /etc/wireguard/clients
+  local f found=0
+  for f in /etc/wireguard/clients/*.conf; do
+    [ -f "$f" ] || continue
+    found=1
+    echo "   • $(basename "$f" .conf)"
+  done
+  if [ "$found" = "0" ]; then
+    echo -e "  ${S}No hay clientes guardados aun. Crea uno con la opcion 1.${N}"
+    return
+  fi
+  echo -ne "  ${W}Nombre del cliente a ver: ${N}"
+  read -r CLI_VER
+  if [ -f "/etc/wireguard/clients/${CLI_VER}.conf" ]; then
+    echo -e "\n  ${M}Configuracion de '$CLI_VER' (IP VPS: $VPS_IP | NS: $DOMAIN):${N}\n"
+    cat "/etc/wireguard/clients/${CLI_VER}.conf"
+  else
+    echo -e "  ${E}✖ No existe el cliente '$CLI_VER'.${N}"
+  fi
+}
+
+eliminar_cliente_wg() {
+  mkdir -p /etc/wireguard/clients
+  local f found=0
+  for f in /etc/wireguard/clients/*.conf; do
+    [ -f "$f" ] || continue
+    found=1
+    echo "   • $(basename "$f" .conf)"
+  done
+  if [ "$found" = "0" ]; then
+    echo -e "  ${S}No hay clientes gestionados para eliminar.${N}"
+    return
+  fi
+  echo -ne "  ${W}Nombre del cliente a eliminar: ${N}"
+  read -r CLI_DEL
+  if [ -z "$CLI_DEL" ] || [ ! -f "/etc/wireguard/clients/${CLI_DEL}.conf" ]; then
+    echo -e "  ${E}✖ No existe el cliente '$CLI_DEL'.${N}"
+    return
+  fi
+  python3 - "$CLI_DEL" << 'DEL_EOF'
+import re, sys
+name = sys.argv[1]
+p = "/etc/wireguard/wg0.conf"
+with open(p, "r") as f:
+    txt = f.read()
+pat = rf"\n?# BEGIN_CLIENT {re.escape(name)}\n.*?# END_CLIENT {re.escape(name)}\n?"
+new_txt, _ = re.subn(pat, "\n", txt, flags=re.S)
+with open(p, "w") as f:
+    f.write(new_txt.rstrip() + "\n")
+DEL_EOF
+  rm -f "/etc/wireguard/clients/${CLI_DEL}.conf"
+  recargar_wg_en_vivo
+  echo -e "  ${M}✔ Cliente '$CLI_DEL' eliminado en vivo (demas clientes intactos).${N}"
+}
+
+menu_clientes_wg() {
+  while true; do
+    mostrar_header
+    local SUBNET_WG TOTAL_WG
+    SUBNET_WG=$(awk -F'= ' '/^Address/{print $2; exit}' /etc/wireguard/wg0.conf 2>/dev/null)
+    [ -z "$SUBNET_WG" ] && SUBNET_WG="Sin crear"
+    TOTAL_WG=$(grep -c '^\[Peer\]' /etc/wireguard/wg0.conf 2>/dev/null || echo 0)
+    echo -e "  ${V}CLIENTES WIREGUARD MULTI-USUARIO${N} ${S}(${C}${SUBNET_WG}${S} | Peers: ${M}${TOTAL_WG}${S})${N}\n"
+    echo -e "  ${C}1${N} ${S}›${N} Crear nuevo cliente WireGuard ${S}(en vivo, sin cortes)${N}"
+    echo -e "  ${C}2${N} ${S}›${N} Listar clientes y handshakes activos"
+    echo -e "  ${C}3${N} ${S}›${N} Ver configuracion (.conf) de un cliente"
+    echo -e "  ${C}4${N} ${S}›${N} Eliminar cliente WireGuard ${S}(en vivo)${N}"
+    echo -e "  ${C}5${N} ${S}›${N} Migrar subred actual /24 → /16 ${S}(conserva llaves)${N}"
+    echo -e "  ${S}0 › Volver${N}\n"
+    echo -ne "  ${V}❯${N} "
+    read -r OP
+    case "$OP" in
+      1) crear_cliente_wg; pausa ;;
+      2) listar_clientes_wg; pausa ;;
+      3) ver_cliente_wg; pausa ;;
+      4) eliminar_cliente_wg; pausa ;;
+      5)
+        if migrar_wg_a_16; then
+          echo -e "  ${M}✔ wg0 migrado de /24 a 10.8.0.1/16 sin cambiar tus llaves.${N}"
+        else
+          echo -e "  ${A}ℹ wg0 ya esta en /16 o aun no ha sido creado.${N}"
+        fi
+        pausa ;;
+      0) return ;;
+    esac
+  done
 }
 
 regenerar_ssl() {
@@ -786,28 +1106,30 @@ menu_protocolos() {
   while true; do
     mostrar_header
     echo -e "  ${V}PROTOCOLOS${N} ${S}(liberan puertos al activar)${N}\n"
-    printf "  ${C}1${N} ${S}›${N} %-26s %b\n" "WG + DNS Base32 (UDP 53)" "$(dot "$(st_wg_b32)")"
-    printf "  ${C}2${N} ${S}›${N} %-26s %b\n" "WG + DNS Binario (UDP 53)" "$(dot "$(st_wg_bin)")"
-    printf "  ${C}3${N} ${S}›${N} %-26s %b\n" "DNSTT / SlowDNS (UDP 53)" "$(dot "$(st_dnstt)")"
-    printf "  ${C}4${N} ${S}›${N} %-26s %b\n" "Stunnel SSL (TCP 53/853)" "$(dot "$(st_stunnel)")"
-    printf "  ${C}5${N} ${S}›${N} %-26s %b\n" "SSH Directo (TCP 53/853)" "$(dot "$(st_ssh_dir)")"
-    printf "  ${C}6${N} ${S}›${N} %-26s %b\n" "Dropbear (TCP 2222)" "$(dot "$(st_drop)")"
-    printf "  ${C}7${N} ${S}›${N} %-26s %b\n" "Proxy HTTP/WS (TCP 80/443)" "$(dot "$(st_ws_proxy)")"
-    printf "  ${C}8${N} ${S}›${N} %-26s %b\n" "BadVPN UDPGW (UDP 7300)" "$(dot "$(st_badvpn)")"
-    echo -e "  ${E}9${N} ${S}›${N} Detener todos y liberar puertos"
-    echo -e "  ${S}0 › Volver${N}\n"
+    printf "  ${C} 1${N} ${S}›${N} %-29s %b\n" "WG + DNS Base32 (UDP 53)" "$(dot "$(st_wg_b32)")"
+    printf "  ${C} 2${N} ${S}›${N} %-29s %b\n" "WG + DNS Binario 1-a-1 (UDP53)" "$(dot "$(st_wg_bin)")"
+    printf "  ${C} 3${N} ${S}›${N} %-29s %b\n" "WG + DNS EDNS0/Push (UDP 53)" "$(dot "$(st_wg_edns)")"
+    printf "  ${C} 4${N} ${S}›${N} %-29s %b\n" "DNSTT / SlowDNS (UDP 53)" "$(dot "$(st_dnstt)")"
+    printf "  ${C} 5${N} ${S}›${N} %-29s %b\n" "Stunnel SSL (TCP 53/853)" "$(dot "$(st_stunnel)")"
+    printf "  ${C} 6${N} ${S}›${N} %-29s %b\n" "SSH Directo (TCP 53/853)" "$(dot "$(st_ssh_dir)")"
+    printf "  ${C} 7${N} ${S}›${N} %-29s %b\n" "Dropbear (TCP 2222)" "$(dot "$(st_drop)")"
+    printf "  ${C} 8${N} ${S}›${N} %-29s %b\n" "Proxy HTTP/WS (TCP 80/443)" "$(dot "$(st_ws_proxy)")"
+    printf "  ${C} 9${N} ${S}›${N} %-29s %b\n" "BadVPN UDPGW (UDP 7300)" "$(dot "$(st_badvpn)")"
+    echo -e "  ${E}10${N} ${S}›${N} Detener todos y liberar puertos"
+    echo -e "  ${S} 0 › Volver${N}\n"
     echo -ne "  ${V}❯${N} "
     read -r OP
     case "$OP" in
       1) instalar_wg_base32; pausa ;;
       2) instalar_wg_binario; pausa ;;
-      3) instalar_dnstt; pausa ;;
-      4) instalar_stunnel; pausa ;;
-      5) instalar_ssh_directo; pausa ;;
-      6) instalar_dropbear; echo -e "  ${M}✔ Dropbear activo en 127.0.0.1:2222${N}"; pausa ;;
-      7) instalar_ws_proxy; pausa ;;
-      8) instalar_badvpn; pausa ;;
-      9) liberar_udp_53; liberar_tcp_53_853; systemctl stop dropbear-tigo.service ws-proxy.service badvpn-udpgw.service 2>/dev/null || true; echo -e "  ${M}✓ Puertos liberados.${N}"; pausa ;;
+      3) instalar_wg_edns0; pausa ;;
+      4) instalar_dnstt; pausa ;;
+      5) instalar_stunnel; pausa ;;
+      6) instalar_ssh_directo; pausa ;;
+      7) instalar_dropbear; echo -e "  ${M}✔ Dropbear activo en 127.0.0.1:2222${N}"; pausa ;;
+      8) instalar_ws_proxy; pausa ;;
+      9) instalar_badvpn; pausa ;;
+      10) liberar_udp_53; liberar_tcp_53_853; systemctl stop dropbear-tigo.service ws-proxy.service badvpn-udpgw.service 2>/dev/null || true; echo -e "  ${M}✓ Puertos liberados.${N}"; pausa ;;
       0) return ;;
     esac
   done
@@ -908,25 +1230,19 @@ menu_herramientas() {
   while true; do
     mostrar_header
     echo -e "  ${V}RED, PUERTOS Y SISTEMA${N}\n"
-    printf "  ${C}1${N} ${S}›${N} %-26s %b\n" "Activar TCP BBR" "$(dot "$(st_bbr)")"
+    printf "  ${C}1${N} ${S}›${N} %-26s %b\n" "Tuning Linux (BBR+8MB+65K)" "$(dot "$(st_bbr)")"
     echo -e "  ${C}2${N} ${S}›${N} Ver puertos y procesos activos (ss)"
     echo -e "  ${C}3${N} ${S}›${N} Reiniciar servicios encendidos"
     echo -e "  ${C}4${N} ${S}›${N} Limpiar cache RAM"
     echo -e "  ${C}5${N} ${S}›${N} Ver estado WireGuard (wg show)"
+    echo -e "  ${C}6${N} ${S}›${N} Ver logs WG+DNS (clientes/Push)"
     echo -e "  ${S}0 › Volver${N}\n"
     echo -ne "  ${V}❯${N} "
     read -r OP
     case "$OP" in
       1)
-        sysctl -w net.core.default_qdisc=fq >/dev/null
-        sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null
-        sysctl -w net.ipv4.tcp_slow_start_after_idle=0 >/dev/null
-        grep -q "tcp_congestion_control=bbr" /etc/sysctl.conf || {
-          echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
-          echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
-          echo "net.ipv4.tcp_slow_start_after_idle=0" >> /etc/sysctl.conf
-        }
-        echo -e "  ${M}✔ BBR activado.${N}"; pausa ;;
+        aplicar_tuning_sistema
+        echo -e "  ${M}✔ Tuning Linux permanente (BBR, 8MB UDP, 65K sockets, conntrack) aplicado.${N}"; pausa ;;
       2)
         echo ""
         ss -tulnp | grep -v '127.0.0.53' | awk 'NR==1 || /LISTEN|UNCONN/ {printf "  %-5s %-22s %s\n", $1, $5, $7}'
@@ -940,11 +1256,14 @@ menu_herramientas() {
         echo -e "  ${M}✔ Cache RAM liberada.${N}"; pausa ;;
       5)
         echo ""; wg show 2>/dev/null || echo -e "  ${S}WireGuard apagado.${N}"; pausa ;;
+      6)
+        echo ""; journalctl -u dns-wg.service -n 15 --no-pager 2>/dev/null || echo -e "  ${S}Sin logs de dns-wg.${N}"; pausa ;;
       0) return ;;
     esac
   done
 }
 
+[ -f /etc/sysctl.d/99-dns-wg.conf ] || aplicar_tuning_sistema
 while true; do
   mostrar_header
   echo -e "  ${C}1${N} ${S}›${N} ${W}Protocolos y Puertos${N}      ${S}(Auto-libera)${N}"
@@ -952,6 +1271,7 @@ while true; do
   echo -e "  ${C}3${N} ${S}›${N} ${W}Claves Privadas y DNS${N}     ${S}(DNSTT/WG/SSL)${N}"
   echo -e "  ${C}4${N} ${S}›${N} ${W}Red, Puertos y Sistema${N}    ${S}(BBR / ss / RAM)${N}"
   echo -e "  ${C}5${N} ${S}›${N} ${W}Ver Credenciales${N}          ${S}(Datos y llaves)${N}"
+  echo -e "  ${C}6${N} ${S}›${N} ${W}Clientes WireGuard (/16)${N}  ${S}(Multi-usuario)${N}"
   echo -e "  ${S}0 › Salir${N}\n"
   echo -ne "  ${V}❯${N} "
   read -r OPT
@@ -961,6 +1281,7 @@ while true; do
     3) menu_claves ;;
     4) menu_herramientas ;;
     5) ver_credenciales; pausa ;;
+    6) menu_clientes_wg ;;
     0) clear; exit 0 ;;
   esac
 done
