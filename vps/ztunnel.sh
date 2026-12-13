@@ -57,6 +57,8 @@ dot()    { [ "$1" = "1" ] && printf "${M}● ON ${N}" || printf "${S}○ OFF${N}
 st_wg_b32() { svc_on dns-wg.service && [ "$WG_MODE" = "base32" ] && echo 1 || echo 0; }
 st_wg_bin() { svc_on dns-wg.service && [ "$WG_MODE" = "binario" ] && echo 1 || echo 0; }
 st_wg_edns(){ svc_on dns-wg.service && [ "$WG_MODE" = "edns0" ] && echo 1 || echo 0; }
+st_hy2()    { svc_on hysteria-server.service && echo 1 || echo 0; }
+st_zudp()   { svc_on zudp-server.service && echo 1 || echo 0; }
 st_dnstt()  { svc_on dnstt-tigo.service && echo 1 || echo 0; }
 st_stunnel(){ svc_on stunnel-tigo.service && echo 1 || echo 0; }
 st_drop()   { svc_on dropbear-tigo.service && echo 1 || echo 0; }
@@ -116,7 +118,7 @@ mostrar_header() {
   [ "$(st_bbr)" = "1" ] && BBR_DOT="${M}●${N}" || BBR_DOT="${S}○${N}"
 
   echo -e "$TOP"
-  echo -e "${BAR}  ${V}◈${N} ${W}Z-TUNNEL CORE${N}   ${S}·${N}   ${C}VPS Manager v3.2${N}"
+  echo -e "${BAR}  ${V}◈${N} ${W}Z-TUNNEL CORE${N}   ${S}·${N}   ${C}VPS Manager v3.3${N}"
   echo -e "$MID"
   echo -e "${BAR}  ${S}IP${N}   ${M}${VPS_IP}${N}      ${S}OS${N}   ${W}${OS_NAME}${N}"
   echo -e "${BAR}  ${S}NS${N}   ${A}${DOMAIN}${N}"
@@ -957,6 +959,368 @@ menu_clientes_wg() {
   done
 }
 
+UDP_DIR="/etc/ztunnel-udp"
+UDP_CONF="$UDP_DIR/udp.conf"
+UDP_USERS="$UDP_DIR/users.json"
+
+cargar_conf_udp() {
+  mkdir -p "$UDP_DIR"
+  if [ ! -f "$UDP_CONF" ]; then
+    cat << 'UCONF_EOF' > "$UDP_CONF"
+HY2_PORT="36712"
+HY2_RANGE="20000:40000"
+HY2_OBFS="ztunnel-obfs-2026"
+HY2_SNI="bing.com"
+ZUDP_PORT="36713"
+ZUDP_RANGE="40001:55000"
+ZUDP_OBFS="ztunnel-zudp-2026"
+ZUDP_REPO="https://github.com/ErraCloud/-z-tunnel-versi-n-dns.git"
+UCONF_EOF
+  fi
+  # shellcheck disable=SC1090
+  source "$UDP_CONF"
+  if [ ! -f "$UDP_USERS" ]; then
+    printf '{\n  "tigo": "clave123"\n}\n' > "$UDP_USERS"
+    chmod 600 "$UDP_USERS"
+  fi
+}
+
+guardar_conf_udp() {
+  mkdir -p "$UDP_DIR"
+  cat << UCONF_W > "$UDP_CONF"
+HY2_PORT="$HY2_PORT"
+HY2_RANGE="$HY2_RANGE"
+HY2_OBFS="$HY2_OBFS"
+HY2_SNI="$HY2_SNI"
+ZUDP_PORT="$ZUDP_PORT"
+ZUDP_RANGE="$ZUDP_RANGE"
+ZUDP_OBFS="$ZUDP_OBFS"
+ZUDP_REPO="$ZUDP_REPO"
+UCONF_W
+}
+
+escribir_helper_udp_nat() {
+  cat << 'NAT_EOF' > /usr/local/bin/ztunnel-udp-nat.sh
+#!/usr/bin/env bash
+ACTION="$1"
+RANGE="$2"
+TARGET="$3"
+[ -z "$ACTION" ] || [ -z "$RANGE" ] || [ -z "$TARGET" ] && exit 0
+WAN_IF=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
+[ -z "$WAN_IF" ] && WAN_IF="eth0"
+
+if [ "$ACTION" = "add" ]; then
+  iptables -t nat -C PREROUTING -i "$WAN_IF" -p udp --dport "$RANGE" -j DNAT --to-destination ":$TARGET" 2>/dev/null || \
+    iptables -t nat -A PREROUTING -i "$WAN_IF" -p udp --dport "$RANGE" -j DNAT --to-destination ":$TARGET"
+  iptables -C INPUT -p udp --dport "$TARGET" -j ACCEPT 2>/dev/null || \
+    iptables -I INPUT -p udp --dport "$TARGET" -j ACCEPT
+elif [ "$ACTION" = "del" ]; then
+  while iptables -t nat -D PREROUTING -i "$WAN_IF" -p udp --dport "$RANGE" -j DNAT --to-destination ":$TARGET" 2>/dev/null; do :; done
+fi
+exit 0
+NAT_EOF
+  chmod +x /usr/local/bin/ztunnel-udp-nat.sh
+}
+
+sincronizar_hysteria_yaml() {
+  cargar_conf_udp
+  [ -d /etc/hysteria ] || return 0
+  python3 - "$UDP_USERS" "$HY2_PORT" "$HY2_OBFS" << 'PY_HY2'
+import json, os, sys
+users_path, port, obfs = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(users_path, "r", encoding="utf-8") as f:
+    users = json.load(f)
+if not users:
+    users = {"tigo": "clave123"}
+lines = [
+    f"listen: :{port}",
+    "tls:",
+    "  cert: /etc/hysteria/server.crt",
+    "  key: /etc/hysteria/server.key",
+]
+if obfs:
+    lines += [
+        "obfs:",
+        "  type: salamander",
+        "  salamander:",
+        f"    password: {json.dumps(obfs)}",
+    ]
+lines += [
+    "auth:",
+    "  type: userpass",
+    "  userpass:",
+]
+for u, p in sorted(users.items()):
+    lines.append(f"    {json.dumps(str(u))}: {json.dumps(str(p))}")
+with open("/etc/hysteria/config.yaml", "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+PY_HY2
+  chown -R hysteria:hysteria /etc/hysteria 2>/dev/null || true
+}
+
+instalar_go_123() {
+  export PATH="/usr/local/go/bin:$PATH"
+  local CUR_MINOR=0
+  if command -v go >/dev/null 2>&1; then
+    CUR_MINOR=$(go version 2>/dev/null | sed -nE 's/.*go1\.([0-9]+).*/\1/p')
+    [ -z "$CUR_MINOR" ] && CUR_MINOR=0
+  fi
+  if [ "$CUR_MINOR" -ge 22 ]; then
+    return 0
+  fi
+  echo -e "  ${C}Instalando Go 1.23 para compilar zudp-server...${N}"
+  local ARCH GO_ARCH
+  ARCH=$(uname -m)
+  case "$ARCH" in
+    x86_64|amd64) GO_ARCH="amd64" ;;
+    aarch64|arm64) GO_ARCH="arm64" ;;
+    *) echo -e "  ${E}✖ Arquitectura no soportada: $ARCH${N}"; return 1 ;;
+  esac
+  command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq curl tar git)
+  curl -fsSL "https://go.dev/dl/go1.23.6.linux-${GO_ARCH}.tar.gz" -o /tmp/go123.tar.gz || return 1
+  rm -rf /usr/local/go
+  tar -C /usr/local -xzf /tmp/go123.tar.gz && rm -f /tmp/go123.tar.gz
+  ln -sf /usr/local/go/bin/go /usr/local/bin/go
+  ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt
+  export PATH="/usr/local/go/bin:$PATH"
+}
+
+instalar_hysteria2() {
+  aplicar_tuning_sistema
+  cargar_conf_udp
+  escribir_helper_udp_nat
+  command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq curl openssl iptables)
+  if ! command -v hysteria >/dev/null 2>&1; then
+    echo -e "  ${C}Descargando e instalando Hysteria v2...${N}"
+    bash <(curl -fsSL https://get.hy2.sh/) >/dev/null 2>&1 || {
+      echo -e "  ${E}✖ Error descargando Hysteria v2.${N}"
+      return 1
+    }
+  fi
+  mkdir -p /etc/hysteria /etc/systemd/system/hysteria-server.service.d
+  if [ ! -f /etc/hysteria/server.crt ] || [ ! -f /etc/hysteria/server.key ]; then
+    openssl req -x509 -nodes -newkey ec:<(openssl ecparam -name prime256v1) \
+      -keyout /etc/hysteria/server.key -out /etc/hysteria/server.crt \
+      -subj "/CN=${HY2_SNI}" -days 3650 >/dev/null 2>&1
+  fi
+  sincronizar_hysteria_yaml
+  cat << HY2_DROP > /etc/systemd/system/hysteria-server.service.d/ztunnel.conf
+[Service]
+LimitNOFILE=65536
+ExecStartPost=+/usr/local/bin/ztunnel-udp-nat.sh add ${HY2_RANGE} ${HY2_PORT}
+ExecStopPost=+/usr/local/bin/ztunnel-udp-nat.sh del ${HY2_RANGE} ${HY2_PORT}
+HY2_DROP
+  systemctl daemon-reload
+  systemctl enable --now hysteria-server.service >/dev/null 2>&1
+  systemctl restart hysteria-server.service >/dev/null 2>&1
+  sleep 1
+  local RANGE_APP="${HY2_RANGE/:/-}"
+  echo -e "\n$TOP"
+  echo -e "${BAR}  ${M}✔ Hysteria v2 Multi-Usuario activo${N}"
+  echo -e "$MID"
+  echo -e "${BAR}  ${S}Host / IP${N}   ${M}$VPS_IP${N}"
+  echo -e "${BAR}  ${S}Rango UDP${N}   ${W}${RANGE_APP}${N} ${S}(base :${HY2_PORT} | no toca :53)${N}"
+  echo -e "${BAR}  ${S}Ofuscacion${N}  ${C}$HY2_OBFS${N} ${S}(Salamander)${N}"
+  echo -e "${BAR}  ${S}SNI${N}         ${A}$HY2_SNI${N} ${S}(Permitir inseguro: ON)${N}"
+  echo -e "$BOT"
+}
+
+instalar_zudp() {
+  aplicar_tuning_sistema
+  cargar_conf_udp
+  escribir_helper_udp_nat
+  command -v git >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq git curl iptables)
+
+  local ZUDP_SRC=""
+  for d in /root/ztunnel-repo/zudp /root/z-tunnel-app/zudp /root/zudp; do
+    if [ -d "$d/cmd/zudp-server" ]; then
+      ZUDP_SRC="$d"
+      break
+    fi
+  done
+
+  if [ -z "$ZUDP_SRC" ]; then
+    echo -e "  ${C}Buscando codigo fuente zudp/ en GitHub...${N}"
+    echo -ne "  ${W}Repo GitHub [${ZUDP_REPO}]: ${N}"
+    read -r INPUT_REPO
+    [ -n "$INPUT_REPO" ] && ZUDP_REPO="$INPUT_REPO" && guardar_conf_udp
+    if [ -d /root/z-tunnel-app/.git ]; then
+      git -C /root/z-tunnel-app pull --ff-only >/dev/null 2>&1 || true
+    else
+      rm -rf /root/z-tunnel-app
+      git clone --depth 1 "$ZUDP_REPO" /root/z-tunnel-app || {
+        echo -e "  ${E}✖ No se pudo clonar el repo (si es privado, subelo o copialo en /root/zudp).${N}"
+        return 1
+      }
+    fi
+    if [ -d /root/z-tunnel-app/zudp/cmd/zudp-server ]; then
+      ZUDP_SRC="/root/z-tunnel-app/zudp"
+    else
+      echo -e "  ${E}✖ Aun no existe la carpeta zudp/cmd/zudp-server en el repositorio.${N}"
+      echo -e "  ${S}Ejecuta primero el prompt de Z-UDP en Google AI Studio, sube a GitHub y vuelve a pulsar esta opcion.${N}"
+      return 1
+    fi
+  fi
+
+  instalar_go_123 || return 1
+  echo -e "  ${C}Compilando zudp-server desde ${ZUDP_SRC}...${N}"
+  (cd "$ZUDP_SRC" && CGO_ENABLED=0 /usr/local/go/bin/go build -o /usr/local/bin/zudp-server ./cmd/zudp-server) || {
+    echo -e "  ${E}✖ Fallo al compilar zudp-server.${N}"
+    return 1
+  }
+  chmod +x /usr/local/bin/zudp-server
+
+  cat << ZUDP_SVC > /etc/systemd/system/zudp-server.service
+[Unit]
+Description=Z-Tunnel Z-UDP Propio Multi-Usuario (Go)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+LimitNOFILE=65536
+ExecStart=/usr/local/bin/zudp-server -listen :${ZUDP_PORT} -obfs ${ZUDP_OBFS} -users ${UDP_USERS}
+ExecStartPost=/usr/local/bin/ztunnel-udp-nat.sh add ${ZUDP_RANGE} ${ZUDP_PORT}
+ExecStopPost=/usr/local/bin/ztunnel-udp-nat.sh del ${ZUDP_RANGE} ${ZUDP_PORT}
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+ZUDP_SVC
+
+  systemctl daemon-reload
+  systemctl enable --now zudp-server.service >/dev/null 2>&1
+  systemctl restart zudp-server.service >/dev/null 2>&1
+  sleep 1
+  local RANGE_APP="${ZUDP_RANGE/:/-}"
+  echo -e "\n$TOP"
+  echo -e "${BAR}  ${M}✔ Z-UDP Propio (Go) Multi-Usuario activo${N}"
+  echo -e "$MID"
+  echo -e "${BAR}  ${S}Host / IP${N}   ${M}$VPS_IP${N}"
+  echo -e "${BAR}  ${S}Rango UDP${N}   ${W}${RANGE_APP}${N} ${S}(base :${ZUDP_PORT} | no toca :53)${N}"
+  echo -e "${BAR}  ${S}Ofuscacion${N}  ${C}$ZUDP_OBFS${N}"
+  echo -e "${BAR}  ${S}Usuarios${N}    ${A}$UDP_USERS${N}"
+  echo -e "$BOT"
+}
+
+recargar_servicios_udp() {
+  sincronizar_hysteria_yaml
+  svc_on hysteria-server.service && systemctl restart hysteria-server.service >/dev/null 2>&1 || true
+  if svc_on zudp-server.service; then
+    systemctl kill -s HUP zudp-server.service 2>/dev/null || systemctl restart zudp-server.service >/dev/null 2>&1 || true
+  fi
+}
+
+crear_usuario_udp() {
+  cargar_conf_udp
+  echo -ne "  ${W}Usuario UDP (sin espacios): ${N}"
+  read -r RAW_U
+  local U_NAME
+  U_NAME=$(echo "$RAW_U" | tr -cd 'A-Za-z0-9_.-')
+  [ -z "$U_NAME" ] && echo -e "  ${E}✖ Usuario invalido.${N}" && return
+  echo -ne "  ${W}Contrasena: ${N}"
+  read -r U_PASS
+  [ -z "$U_PASS" ] && echo -e "  ${E}✖ Contrasena vacia.${N}" && return
+
+  python3 - "$UDP_USERS" "$U_NAME" "$U_PASS" << 'PY_ADD'
+import json, sys
+p, u, pw = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(p, "r", encoding="utf-8") as f:
+    d = json.load(f)
+d[u] = pw
+with open(p, "w", encoding="utf-8") as f:
+    json.dump(d, f, indent=2, sort_keys=True)
+PY_ADD
+  recargar_servicios_udp
+  echo -e "  ${M}✔ Usuario '$U_NAME' activo en Hysteria v2 y Z-UDP Propio.${N}"
+}
+
+listar_usuarios_udp() {
+  cargar_conf_udp
+  echo -e "\n  ${C}Credenciales UDP para Z-Tunnel Custom (IP: ${M}$VPS_IP${C}):${N}"
+  echo -e "   • Hysteria v2 : Rango ${W}${HY2_RANGE/:/-}${N} | Obfs: ${C}${HY2_OBFS}${N} | SNI: ${A}${HY2_SNI}${N}"
+  echo -e "   • Z-UDP Propio: Rango ${W}${ZUDP_RANGE/:/-}${N} | Obfs: ${C}${ZUDP_OBFS}${N}\n"
+  echo -e "  ${C}Usuarios registrados:${N}"
+  python3 - "$UDP_USERS" << 'PY_LS'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    d = json.load(f)
+for u, pw in sorted(d.items()):
+    print(f"   • {u:<18} clave: {pw}")
+PY_LS
+}
+
+eliminar_usuario_udp() {
+  cargar_conf_udp
+  listar_usuarios_udp
+  echo -ne "\n  ${W}Usuario a eliminar: ${N}"
+  read -r U_DEL
+  [ -z "$U_DEL" ] && return
+  python3 - "$UDP_USERS" "$U_DEL" << 'PY_RM'
+import json, sys
+p, u = sys.argv[1], sys.argv[2]
+with open(p, "r", encoding="utf-8") as f:
+    d = json.load(f)
+if u in d:
+    del d[u]
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(d, f, indent=2, sort_keys=True)
+    print("OK")
+else:
+    print("NO")
+PY_RM
+  recargar_servicios_udp
+  echo -e "  ${M}✔ Lista de usuarios UDP actualizada.${N}"
+}
+
+editar_claves_udp() {
+  cargar_conf_udp
+  echo -ne "  ${W}Clave Salamander Hysteria v2 [${HY2_OBFS}]: ${N}"; read -r V1; [ -n "$V1" ] && HY2_OBFS="$V1"
+  echo -ne "  ${W}SNI certificado Hysteria v2 [${HY2_SNI}]: ${N}"; read -r V2; [ -n "$V2" ] && HY2_SNI="$V2"
+  echo -ne "  ${W}Clave ofuscacion Z-UDP Propio [${ZUDP_OBFS}]: ${N}"; read -r V3; [ -n "$V3" ] && ZUDP_OBFS="$V3"
+  guardar_conf_udp
+  sincronizar_hysteria_yaml
+  if [ -f /etc/systemd/system/zudp-server.service ]; then
+    sed -i "s|-obfs [^ ]*|-obfs ${ZUDP_OBFS}|" /etc/systemd/system/zudp-server.service
+    systemctl daemon-reload
+  fi
+  svc_on hysteria-server.service && systemctl restart hysteria-server.service >/dev/null 2>&1 || true
+  svc_on zudp-server.service && systemctl restart zudp-server.service >/dev/null 2>&1 || true
+  echo -e "  ${M}✔ Claves UDP actualizadas y servicios recargados.${N}"
+}
+
+menu_usuarios_udp() {
+  cargar_conf_udp
+  while true; do
+    mostrar_header
+    local CNT_U
+    CNT_U=$(python3 -c "import json; print(len(json.load(open('$UDP_USERS'))))" 2>/dev/null || echo 0)
+    echo -e "  ${V}USUARIOS UDP (HYSTERIA v2 + Z-UDP)${N} ${S}(Usuarios: ${M}${CNT_U}${S})${N}\n"
+    echo -e "  ${C}1${N} ${S}›${N} Crear o actualizar usuario UDP"
+    echo -e "  ${C}2${N} ${S}›${N} Listar usuarios y datos para Z-Tunnel Custom"
+    echo -e "  ${C}3${N} ${S}›${N} Eliminar usuario UDP"
+    echo -e "  ${C}4${N} ${S}›${N} Cambiar claves de ofuscacion y SNI"
+    echo -e "  ${C}5${N} ${S}›${N} Ver logs de Hysteria v2 y Z-UDP"
+    echo -e "  ${S}0 › Volver${N}\n"
+    echo -ne "  ${V}❯${N} "
+    read -r OP
+    case "$OP" in
+      1) crear_usuario_udp; pausa ;;
+      2) listar_usuarios_udp; pausa ;;
+      3) eliminar_usuario_udp; pausa ;;
+      4) editar_claves_udp; pausa ;;
+      5)
+        echo -e "\n  ${C}--- Hysteria v2 ---${N}"
+        journalctl -u hysteria-server.service -n 8 --no-pager 2>/dev/null || echo "  Sin logs"
+        echo -e "\n  ${C}--- Z-UDP Propio ---${N}"
+        journalctl -u zudp-server.service -n 8 --no-pager 2>/dev/null || echo "  Sin logs"
+        pausa ;;
+      0) return ;;
+    esac
+  done
+}
+
 regenerar_ssl() {
   mkdir -p /etc/stunnel
   openssl req -new -x509 -days 3650 -nodes -out /etc/stunnel/stunnel.pem -keyout /etc/stunnel/stunnel.pem -subj "/CN=$DOMAIN" 2>/dev/null
@@ -1115,7 +1479,9 @@ menu_protocolos() {
     printf "  ${C} 7${N} ${S}›${N} %-29s %b\n" "Dropbear (TCP 2222)" "$(dot "$(st_drop)")"
     printf "  ${C} 8${N} ${S}›${N} %-29s %b\n" "Proxy HTTP/WS (TCP 80/443)" "$(dot "$(st_ws_proxy)")"
     printf "  ${C} 9${N} ${S}›${N} %-29s %b\n" "BadVPN UDPGW (UDP 7300)" "$(dot "$(st_badvpn)")"
-    echo -e "  ${E}10${N} ${S}›${N} Detener todos y liberar puertos"
+    printf "  ${C}10${N} ${S}›${N} %-29s %b\n" "Hysteria v2 (UDP 36712)" "$(dot "$(st_hy2)")"
+    printf "  ${C}11${N} ${S}›${N} %-29s %b\n" "Z-UDP Propio (UDP 36713)" "$(dot "$(st_zudp)")"
+    echo -e "  ${E}12${N} ${S}›${N} Detener todos y liberar puertos"
     echo -e "  ${S} 0 › Volver${N}\n"
     echo -ne "  ${V}❯${N} "
     read -r OP
@@ -1129,7 +1495,9 @@ menu_protocolos() {
       7) instalar_dropbear; echo -e "  ${M}✔ Dropbear activo en 127.0.0.1:2222${N}"; pausa ;;
       8) instalar_ws_proxy; pausa ;;
       9) instalar_badvpn; pausa ;;
-      10) liberar_udp_53; liberar_tcp_53_853; systemctl stop dropbear-tigo.service ws-proxy.service badvpn-udpgw.service 2>/dev/null || true; echo -e "  ${M}✓ Puertos liberados.${N}"; pausa ;;
+      10) instalar_hysteria2; pausa ;;
+      11) instalar_zudp; pausa ;;
+      12) liberar_udp_53; liberar_tcp_53_853; systemctl stop dropbear-tigo.service ws-proxy.service badvpn-udpgw.service hysteria-server.service zudp-server.service 2>/dev/null || true; echo -e "  ${M}✓ Puertos liberados.${N}"; pausa ;;
       0) return ;;
     esac
   done
@@ -1272,6 +1640,7 @@ while true; do
   echo -e "  ${C}4${N} ${S}›${N} ${W}Red, Puertos y Sistema${N}    ${S}(BBR / ss / RAM)${N}"
   echo -e "  ${C}5${N} ${S}›${N} ${W}Ver Credenciales${N}          ${S}(Datos y llaves)${N}"
   echo -e "  ${C}6${N} ${S}›${N} ${W}Clientes WireGuard (/16)${N}  ${S}(Multi-usuario)${N}"
+  echo -e "  ${C}7${N} ${S}›${N} ${W}Usuarios UDP (Hy2/ZUDP)${N}   ${S}(Hysteria y Z-UDP)${N}"
   echo -e "  ${S}0 › Salir${N}\n"
   echo -ne "  ${V}❯${N} "
   read -r OPT
@@ -1282,6 +1651,7 @@ while true; do
     4) menu_herramientas ;;
     5) ver_credenciales; pausa ;;
     6) menu_clientes_wg ;;
+    7) menu_usuarios_udp ;;
     0) clear; exit 0 ;;
   esac
 done
